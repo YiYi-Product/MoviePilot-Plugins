@@ -17,6 +17,9 @@ def plugin_module(monkeypatch):
     class SystemConfigKey(Enum):
         """模拟 MoviePilot 配置枚举"""
         MediaServers = "MediaServers"
+        UserFilterRuleGroups = "UserFilterRuleGroups"
+        BestVersionFilterRuleGroups = "BestVersionFilterRuleGroups"
+        SubscribeFilterRuleGroups = "SubscribeFilterRuleGroups"
 
     class MediaType(Enum):
         """模拟 MoviePilot 媒体类型枚举"""
@@ -123,6 +126,8 @@ def plugin_module(monkeypatch):
         def get_by_hash(self, download_hash):
             return history_store.get(download_hash)
 
+    subscribe_updates = []
+
     class SubscribeOper:
         """隔离的订阅数据库操作替身"""
         def list(self):
@@ -130,6 +135,14 @@ def plugin_module(monkeypatch):
 
         def get(self, sid):
             return subscribes_store.get(int(sid))
+
+        def update(self, sid, payload):
+            item = subscribes_store.get(int(sid))
+            if item is not None:
+                subscribe_updates.append((int(sid), copy.deepcopy(payload)))
+                for k, v in (payload or {}).items():
+                    setattr(item, k, copy.deepcopy(v))
+            return item
 
         def delete(self, sid):
             return subscribes_store.pop(int(sid), None)
@@ -155,6 +168,12 @@ def plugin_module(monkeypatch):
                 name=kwargs["title"],
                 year=kwargs.get("year"),
                 best_version=kwargs.get("best_version", 0),
+                quality=kwargs.get("quality"),
+                resolution=kwargs.get("resolution"),
+                effect=kwargs.get("effect"),
+                include=kwargs.get("include"),
+                exclude=kwargs.get("exclude"),
+                filter_groups=copy.deepcopy(kwargs.get("filter_groups")),
                 state="R",
                 total_episode=12 if kwargs["mtype"] == MediaType.TV else None,
                 lack_episode=4 if kwargs["mtype"] == MediaType.TV else None,
@@ -168,12 +187,21 @@ def plugin_module(monkeypatch):
             self.data = {}
             self.config = {}
             self.servers = []
+            self.system_config_store = {}
             self.events = []
-            self.systemconfig = SimpleNamespace(get=lambda key: copy.deepcopy(self.servers), set=self._set_servers)
+            self.systemconfig = SimpleNamespace(get=self._get_system_config, set=self._set_servers)
             self.eventmanager = SimpleNamespace(send_event=lambda *args: self.events.append(args))
 
+        def _get_system_config(self, key):
+            if key == SystemConfigKey.MediaServers:
+                return copy.deepcopy(self.servers)
+            return copy.deepcopy(self.system_config_store.get(key))
+
         def _set_servers(self, key, servers):
-            self.servers = copy.deepcopy(servers)
+            if key == SystemConfigKey.MediaServers:
+                self.servers = copy.deepcopy(servers)
+            else:
+                self.system_config_store[key] = copy.deepcopy(servers)
             return True
 
         def save_data(self, key, value):
@@ -231,6 +259,7 @@ def plugin_module(monkeypatch):
     module._test_doubles = SimpleNamespace(
         subscribes_store=subscribes_store,
         subscribe_calls=subscribe_calls,
+        subscribe_updates=subscribe_updates,
         SubscribeChain=SubscribeChain,
         SearchChain=SearchChain,
         DownloadChain=DownloadChain,
@@ -240,6 +269,7 @@ def plugin_module(monkeypatch):
         download_single_calls=download_single_calls,
         batch_download_calls=batch_download_calls,
         history_store=history_store,
+        SystemConfigKey=SystemConfigKey,
         MediaType=MediaType,
         Event=Event,
         EventType=event_types,
@@ -263,6 +293,9 @@ def load_v3_host_plugin(monkeypatch):
     def _loader(plugin_rel_path: str = "plugins.v3/yiyimedia/__init__.py"):
         class SystemConfigKey(Enum):
             MediaServers = "MediaServers"
+            UserFilterRuleGroups = "UserFilterRuleGroups"
+            BestVersionFilterRuleGroups = "BestVersionFilterRuleGroups"
+            SubscribeFilterRuleGroups = "SubscribeFilterRuleGroups"
 
         class MediaType(Enum):
             MOVIE = "电影"
@@ -330,9 +363,13 @@ def load_v3_host_plugin(monkeypatch):
             prefix = "tmdb" if src == MediaSource.TMDB else src.value
             return f"{prefix}:{mid}"
 
-        allowed_sub_fields = {"best_version", "sites", "downloader", "save_path", "quality", "resolution"}
+        allowed_sub_fields = {
+            "best_version", "sites", "downloader", "save_path",
+            "quality", "resolution", "effect", "include", "exclude", "filter_groups",
+        }
         subscribes_store = {}
         subscribe_calls = []
+        subscribe_updates = []
         next_sub_id = [200]
         search_contexts = []
         search_calls = []
@@ -470,6 +507,14 @@ def load_v3_host_plugin(monkeypatch):
             def get(self, sid):
                 return subscribes_store.get(int(sid))
 
+            def update(self, sid, payload):
+                item = subscribes_store.get(int(sid))
+                if item is not None:
+                    subscribe_updates.append((int(sid), copy.deepcopy(payload)))
+                    for k, v in (payload or {}).items():
+                        setattr(item, k, copy.deepcopy(v))
+                return item
+
             def delete(self, sid):
                 return subscribes_store.pop(int(sid), None)
 
@@ -515,6 +560,12 @@ def load_v3_host_plugin(monkeypatch):
                     name=title,
                     year=year,
                     best_version=kwargs.get("best_version", 0),
+                    quality=kwargs.get("quality"),
+                    resolution=kwargs.get("resolution"),
+                    effect=kwargs.get("effect"),
+                    include=kwargs.get("include"),
+                    exclude=kwargs.get("exclude"),
+                    filter_groups=copy.deepcopy(kwargs.get("filter_groups")),
                     state="R",
                     total_episode=12 if mtype == MediaType.TV else None,
                     lack_episode=4 if mtype == MediaType.TV else None,
@@ -561,12 +612,21 @@ def load_v3_host_plugin(monkeypatch):
                 self.data = {}
                 self.config = {}
                 self.servers = []
+                self.system_config_store = {}
                 self.events = []
-                self.systemconfig = SimpleNamespace(get=lambda key: copy.deepcopy(self.servers), set=self._set_servers)
+                self.systemconfig = SimpleNamespace(get=self._get_system_config, set=self._set_servers)
                 self.eventmanager = SimpleNamespace(send_event=lambda *args: self.events.append(args))
 
+            def _get_system_config(self, key):
+                if key == SystemConfigKey.MediaServers:
+                    return copy.deepcopy(self.servers)
+                return copy.deepcopy(self.system_config_store.get(key))
+
             def _set_servers(self, key, servers):
-                self.servers = copy.deepcopy(servers)
+                if key == SystemConfigKey.MediaServers:
+                    self.servers = copy.deepcopy(servers)
+                else:
+                    self.system_config_store[key] = copy.deepcopy(servers)
                 return True
 
             def save_data(self, key, value):
@@ -644,6 +704,7 @@ def load_v3_host_plugin(monkeypatch):
         module._test_doubles = SimpleNamespace(
             subscribes_store=subscribes_store,
             subscribe_calls=subscribe_calls,
+            subscribe_updates=subscribe_updates,
             SubscribeChain=SubscribeChain,
             SearchChain=SearchChain,
             MediaChain=MediaChain,
@@ -655,6 +716,7 @@ def load_v3_host_plugin(monkeypatch):
             download_single_calls=download_single_calls,
             batch_download_calls=batch_download_calls,
             history_store=history_store,
+            SystemConfigKey=SystemConfigKey,
             MediaSource=MediaSource,
             MediaType=MediaType,
             Event=Event,

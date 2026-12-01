@@ -67,13 +67,14 @@ except ImportError:  # pragma: no cover - 兼容精简宿主环境
 API_BASE = "/api/media/integrations/moviepilot"
 STATE_KEY = "connection"
 SUBSCRIPTIONS_KEY = "subscriptions"
-PROTOCOL_VERSION = 4
-CAPABILITIES = ["media_server", "subscribe", "download", "torrent_upload"]
+PROTOCOL_VERSION = 5
+CAPABILITIES = ["media_server", "subscribe", "download", "torrent_upload", "subscribe_filters"]
 MAX_TRACKED_SUBSCRIPTIONS = 2000
 MAX_SEARCH_SESSIONS = 32
 SEARCH_SESSION_TTL_SECONDS = 900
 MAX_SEARCH_RESULTS = 100
 MAX_TORRENT_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_FILTER_GROUPS = 20
 
 
 class IntegrationError(ValueError):
@@ -86,7 +87,7 @@ class YiYiMedia(_PluginBase):
     plugin_name = "YiYi Media"
     plugin_desc = "双向配对授权、自动添加 YiYi Media 媒体服务器并联动处理求片订阅、缺集直连下载与审核种子投递。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.0.0"
+    plugin_version = "2.1.0"
     plugin_author = "YiYi-Product"
     author_url = "https://github.com/YiYi-Product"
     plugin_config_prefix = "yiyimedia_"
@@ -146,6 +147,10 @@ class YiYiMedia(_PluginBase):
             """按已验证连接创建或幂等关联 MoviePilot 订阅"""
             return self.create_subscribe(payload, authorization)
 
+        def subscribe_options_callback(authorization=Depends(self.verify_integration_key)):
+            """返回 MoviePilot 已配置的订阅过滤规则组与默认策略"""
+            return self.get_subscribe_options(authorization)
+
         def query_subscribes_callback(payload: Dict[str, Any] = Body(...),
                                       authorization=Depends(self.verify_integration_key)):
             """批量读取关联订阅的当前状态与剩余集数"""
@@ -183,6 +188,8 @@ class YiYiMedia(_PluginBase):
              "summary": "YiYi 解除配对", "allow_anonymous": True},
             {"path": "/subscribes", "endpoint": create_subscribe_callback, "methods": ["POST"],
              "summary": "YiYi 创建或关联求片订阅", "allow_anonymous": True},
+            {"path": "/subscribes/options", "endpoint": subscribe_options_callback, "methods": ["GET"],
+             "summary": "YiYi 读取订阅过滤规则组", "allow_anonymous": True},
             {"path": "/subscribes/query", "endpoint": query_subscribes_callback, "methods": ["POST"],
              "summary": "YiYi 批量查询订阅进度", "allow_anonymous": True},
             {"path": "/subscribes/cancel", "endpoint": cancel_subscribe_callback, "methods": ["POST"],
@@ -302,8 +309,139 @@ class YiYiMedia(_PluginBase):
             return True
         return any(tok in text for tok in ("media_source", "media_id", "tmdbid", "tmdb_id"))
 
+    @staticmethod
+    def _validate_optional_regex(raw: Any, field_name: str, max_len: int) -> Optional[str]:
+        """校验可选正则过滤参数（resolution / quality / effect / include / exclude）"""
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        if len(text) > max_len:
+            raise HTTPException(status_code=400, detail=f"{field_name} 长度不能超过 {max_len} 个字符")
+        try:
+            re.compile(text)
+        except re.error as exc:
+            raise HTTPException(status_code=400, detail=f"{field_name} 正则表达式无效") from exc
+        return text
+
+    @staticmethod
+    def _parse_filter_groups(raw: Any) -> Optional[List[str]]:
+        """解析过滤规则组名称列表，去重并限制数量"""
+        if raw is None:
+            return None
+        if not isinstance(raw, list):
+            raise HTTPException(status_code=400, detail="filterGroups 必须是字符串数组")
+        groups: List[str] = []
+        seen = set()
+        for item in raw:
+            if item is None:
+                continue
+            name = str(item).strip()
+            if not name:
+                continue
+            if len(name) > 128:
+                raise HTTPException(status_code=400, detail="过滤规则组名称过长")
+            if name not in seen:
+                seen.add(name)
+                groups.append(name)
+            if len(groups) >= MAX_FILTER_GROUPS:
+                break
+        return groups or None
+
+    @classmethod
+    def _extract_subscribe_filters(cls, data: Dict[str, Any]) -> Dict[str, Any]:
+        """提取并校验订阅版本与过滤规则参数，仅保留非空字段"""
+        filters: Dict[str, Any] = {}
+        quality = cls._validate_optional_regex(data.get("quality"), "quality", 256)
+        if quality is not None:
+            filters["quality"] = quality
+        resolution = cls._validate_optional_regex(data.get("resolution"), "resolution", 128)
+        if resolution is not None:
+            filters["resolution"] = resolution
+        effect = cls._validate_optional_regex(data.get("effect"), "effect", 256)
+        if effect is not None:
+            filters["effect"] = effect
+        include = cls._validate_optional_regex(data.get("include"), "include", 500)
+        if include is not None:
+            filters["include"] = include
+        exclude = cls._validate_optional_regex(data.get("exclude"), "exclude", 500)
+        if exclude is not None:
+            filters["exclude"] = exclude
+        raw_groups = data.get("filterGroups") if "filterGroups" in data else data.get("filter_groups")
+        filter_groups = cls._parse_filter_groups(raw_groups)
+        if filter_groups:
+            filters["filter_groups"] = filter_groups
+        return filters
+
+    def _safe_systemconfig_get(self, key_name: str) -> Any:
+        """按 SystemConfigKey 枚举名安全读取 MoviePilot 系统配置，兼容不同版本"""
+        config_key = getattr(SystemConfigKey, key_name, None)
+        if config_key is None:
+            return None
+        try:
+            return self.systemconfig.get(config_key)
+        except Exception:
+            return None
+
+    def get_subscribe_options(self, authorization: Optional[tuple] = None) -> dict:
+        """只读返回 MoviePilot 已配置的过滤规则组及默认订阅/洗版规则组名"""
+        with self._state_lock:
+            self._validate_callback(authorization)
+        raw_groups = self._safe_systemconfig_get("UserFilterRuleGroups")
+        filter_groups: List[Dict[str, str]] = []
+        seen_names = set()
+        if isinstance(raw_groups, list):
+            for entry in raw_groups:
+                if isinstance(entry, dict):
+                    name = str(entry.get("name") or "").strip()
+                    media_type = str(entry.get("media_type") or "").strip()
+                    category = str(entry.get("category") or "").strip()
+                else:
+                    name = str(getattr(entry, "name", "") or "").strip()
+                    media_type = str(getattr(entry, "media_type", "") or "").strip()
+                    category = str(getattr(entry, "category", "") or "").strip()
+                if not name or name in seen_names:
+                    continue
+                seen_names.add(name)
+                filter_groups.append({
+                    "name": name[:128],
+                    "mediaType": media_type[:64],
+                    "category": category[:128],
+                })
+                if len(filter_groups) >= 100:
+                    break
+
+        def _string_list(raw_val: Any) -> List[str]:
+            if not isinstance(raw_val, list):
+                return []
+            out: List[str] = []
+            seen = set()
+            for item in raw_val:
+                if not isinstance(item, str):
+                    continue
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    out.append(cleaned[:128])
+                if len(out) >= 50:
+                    break
+            return out
+
+        return {
+            "success": True,
+            "filterGroups": filter_groups,
+            "defaultBestVersionFilterGroups": _string_list(
+                self._safe_systemconfig_get("BestVersionFilterRuleGroups")
+            ),
+            "defaultSubscribeFilterGroups": _string_list(
+                self._safe_systemconfig_get("SubscribeFilterRuleGroups")
+            ),
+        }
+
     def _add_subscribe(self, mtype: Any, title: str, year: str, tmdb_id: int,
-                       season: Optional[int], best_version: int, username: str) -> Tuple[Any, Any]:
+                       season: Optional[int], best_version: int, username: str,
+                       filters: Optional[Dict[str, Any]] = None) -> Tuple[Any, Any]:
         """兼容 MoviePilot V3（media_source/media_id）、V2（tmdbid）及异构宿主的订阅写入"""
         add_fn = SubscribeChain().add
         base: Dict[str, Any] = {
@@ -315,6 +453,8 @@ class YiYiMedia(_PluginBase):
             "exist_ok": True,
             "username": username,
         }
+        if filters:
+            base.update(filters)
         v3_identity: Dict[str, Any] = {
             "media_source": self._tmdb_media_source(),
             "media_id": str(tmdb_id),
@@ -458,6 +598,7 @@ class YiYiMedia(_PluginBase):
         if year and not re.fullmatch(r"[0-9]{4}", year):
             year = ""
         best_version = 1 if bool(data.get("bestVersion")) else 0
+        filters = self._extract_subscribe_filters(data)
         request_id = data.get("requestId")
         tracked_request_id = int(request_id) if isinstance(request_id, int) and request_id > 0 else None
         username = str(data.get("username") or "").strip()[:64] or "YiYi Media"
@@ -466,15 +607,28 @@ class YiYiMedia(_PluginBase):
         existing = self._find_existing_subscribe(oper, media_kind, tmdb_id, season)
         if existing is not None:
             sub_id = int(getattr(existing, "id"))
+            update_payload: Dict[str, Any] = {}
+            if best_version and not getattr(existing, "best_version", 0):
+                update_payload["best_version"] = 1
+            if filters:
+                update_payload.update(filters)
+            updated_existing = False
+            if update_payload and callable(getattr(oper, "update", None)):
+                try:
+                    oper.update(sub_id, update_payload)
+                    existing = oper.get(sub_id) or existing
+                    updated_existing = True
+                except Exception:
+                    updated_existing = False
             self._remember_subscription(sub_id, tracked_request_id, media_kind, tmdb_id, season)
             return {
                 "success": True,
-                "action": "ATTACHED",
+                "action": "UPDATED" if updated_existing else "ATTACHED",
                 "mpSubscribeId": sub_id,
                 "state": str(getattr(existing, "state", "") or "R"),
                 "totalEpisode": self._optional_int(getattr(existing, "total_episode", None)),
                 "lackEpisode": self._optional_int(getattr(existing, "lack_episode", None)),
-                "message": "已关联 MoviePilot 中已存在的同款订阅",
+                "message": "已关联并更新 MoviePilot 已有订阅的版本过滤条件" if updated_existing else "已关联 MoviePilot 中已存在的同款订阅",
             }
 
         mtype = MediaType.TV if media_kind == "TV" else MediaType.MOVIE
@@ -487,6 +641,7 @@ class YiYiMedia(_PluginBase):
                 season=season,
                 best_version=best_version,
                 username=username,
+                filters=filters,
             )
         except Exception:
             return {"success": False, "action": "FAILED", "message": "MoviePilot 执行添加订阅时发生内部异常"}
@@ -1649,7 +1804,7 @@ class YiYiMedia(_PluginBase):
         self._require_ok(response)
         data = response.json()
         connection_id = data.get("connectionId", "")
-        if not re.fullmatch(r"[a-f0-9-]{36}", connection_id) or data.get("protocolVersion") not in (1, 2, 3, 4):
+        if not re.fullmatch(r"[a-f0-9-]{36}", connection_id) or data.get("protocolVersion") not in (1, 2, 3, 4, 5):
             raise IntegrationError("不支持的配对协议")
         with self._state_lock:
             if not self._current(generation):

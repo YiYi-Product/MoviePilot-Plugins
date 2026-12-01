@@ -323,10 +323,11 @@ def test_subscribe_endpoints_create_attach_query_and_cancel(plugin, plugin_modul
     with TestClient(app) as client:
         ping = client.get("/ping", headers={"X-YiYi-Integration-Key": key})
         assert ping.status_code == 200
-        assert ping.json()["protocolVersion"] == 4
+        assert ping.json()["protocolVersion"] == 5
         assert "subscribe" in ping.json()["capabilities"]
         assert "download" in ping.json()["capabilities"]
         assert "torrent_upload" in ping.json()["capabilities"]
+        assert "subscribe_filters" in ping.json()["capabilities"]
 
         assert client.post("/subscribes", json={"mediaType": "TV", "tmdbId": 1399, "title": "权力的游戏", "season": 2}).status_code == 401
 
@@ -993,3 +994,180 @@ def test_package_indexes_match_plugin_versions():
     assert pkg_v3["version"] == v3_ver
     assert pkg_v3["system_version"] == ">=3.0.0"
     assert next(iter(pkg_v3["history"])) == f"v{v3_ver}"
+
+
+def test_subscribe_filters_and_options_v2(plugin, plugin_module, monkeypatch):
+    """协议 v5：支持透传版本过滤与规则组、更新已有订阅版本条件、拒绝非法正则及查询只读规则组列表"""
+    install_request(monkeypatch, plugin)
+    plugin.synchronize()
+    key = plugin.get_data("connection")["callback_key"]
+    sk = plugin_module._test_doubles.SystemConfigKey
+    plugin.system_config_store[sk.UserFilterRuleGroups] = [
+        {"name": "4K洗版组", "media_type": "电影", "category": "动画电影"},
+        {"name": "日常1080p", "media_type": "", "category": ""},
+        {"name": "4K洗版组", "media_type": "电影", "category": "重复项"},
+    ]
+    plugin.system_config_store[sk.BestVersionFilterRuleGroups] = ["4K洗版组"]
+    plugin.system_config_store[sk.SubscribeFilterRuleGroups] = ["日常1080p"]
+
+    app = FastAPI()
+    for api in plugin.get_api():
+        api = dict(api)
+        api.pop("allow_anonymous")
+        app.add_api_route(**api)
+
+    with TestClient(app) as client:
+        # 1. 未授权访问规则组选项被拒绝
+        assert client.get("/subscribes/options").status_code == 401
+        opts = client.get("/subscribes/options", headers={"X-YiYi-Integration-Key": key})
+        assert opts.status_code == 200
+        assert opts.json() == {
+            "success": True,
+            "filterGroups": [
+                {"name": "4K洗版组", "mediaType": "电影", "category": "动画电影"},
+                {"name": "日常1080p", "mediaType": "", "category": ""},
+            ],
+            "defaultBestVersionFilterGroups": ["4K洗版组"],
+            "defaultSubscribeFilterGroups": ["日常1080p"],
+        }
+
+        # 2. 非法正则直接返回 400
+        bad = client.post(
+            "/subscribes",
+            headers={"X-YiYi-Integration-Key": key},
+            json={
+                "requestId": 40,
+                "mediaType": "MOVIE",
+                "tmdbId": 1545621,
+                "title": "名侦探柯南：高速公路的堕天使",
+                "resolution": "[unclosed",
+            },
+        )
+        assert bad.status_code == 400
+
+        # 3. 新建洗版订阅时透传完整版本条件
+        created = client.post(
+            "/subscribes",
+            headers={"X-YiYi-Integration-Key": key},
+            json={
+                "requestId": 41,
+                "mediaType": "MOVIE",
+                "tmdbId": 1545621,
+                "title": "名侦探柯南：高速公路的堕天使",
+                "year": 2026,
+                "bestVersion": True,
+                "resolution": "4K|2160p|x2160",
+                "quality": "Remux",
+                "effect": "Dolby[\\s.]+Vision|DOVI|[\\s.]+DV[\\s.]+",
+                "include": "中字|国粤",
+                "exclude": "TC|CAM",
+                "filterGroups": ["4K洗版组", "4K洗版组"],
+                "username": "haibara",
+            },
+        )
+        assert created.status_code == 200
+        body = created.json()
+        assert body["success"] is True
+        assert body["action"] == "CREATED"
+        sub_id = body["mpSubscribeId"]
+        call = plugin_module._test_doubles.subscribe_calls[-1]
+        assert call["best_version"] == 1
+        assert call["resolution"] == "4K|2160p|x2160"
+        assert call["quality"] == "Remux"
+        assert call["effect"] == "Dolby[\\s.]+Vision|DOVI|[\\s.]+DV[\\s.]+"
+        assert call["include"] == "中字|国粤"
+        assert call["exclude"] == "TC|CAM"
+        assert call["filter_groups"] == ["4K洗版组"]
+
+        # 4. 已有订阅收到新的洗版版本条件时自动更新订阅，不再忽略
+        updated = client.post(
+            "/subscribes",
+            headers={"X-YiYi-Integration-Key": key},
+            json={
+                "requestId": 42,
+                "mediaType": "MOVIE",
+                "tmdbId": 1545621,
+                "title": "名侦探柯南：高速公路的堕天使",
+                "year": 2026,
+                "bestVersion": True,
+                "quality": "Blu-?Ray",
+                "filterGroups": ["4K洗版组", "日常1080p"],
+            },
+        )
+        assert updated.status_code == 200
+        assert updated.json()["action"] == "UPDATED"
+        assert updated.json()["mpSubscribeId"] == sub_id
+        assert plugin_module._test_doubles.subscribe_updates[-1] == (
+            sub_id,
+            {"quality": "Blu-?Ray", "filter_groups": ["4K洗版组", "日常1080p"]},
+        )
+
+
+@pytest.mark.parametrize("plugin_rel_path", [
+    "plugins.v3/yiyimedia/__init__.py",
+    "plugins.v2/yiyimedia/__init__.py",
+])
+def test_subscribe_filters_and_options_v3_host(load_v3_host_plugin, monkeypatch, plugin_rel_path):
+    """V3 严格白名单宿主下，新建与更新洗版订阅均完整写入版本过滤参数并支持读取规则组"""
+    module, plugin = load_v3_host_plugin(plugin_rel_path)
+    doubles = module._test_doubles
+    install_request(monkeypatch, plugin)
+    plugin.synchronize()
+    auth = plugin.verify_integration_key(plugin.get_data("connection")["callback_key"])
+
+    sk = doubles.SystemConfigKey
+    plugin.system_config_store[sk.UserFilterRuleGroups] = [
+        SimpleNamespace(name="V3高码率4K", media_type="电影", category=""),
+    ]
+    plugin.system_config_store[sk.BestVersionFilterRuleGroups] = ["V3高码率4K"]
+
+    opts = plugin.get_subscribe_options(auth)
+    assert opts["success"] is True
+    assert opts["filterGroups"] == [{"name": "V3高码率4K", "mediaType": "电影", "category": ""}]
+    assert opts["defaultBestVersionFilterGroups"] == ["V3高码率4K"]
+
+    # 先创建普通订阅（非洗版、无版本条件）
+    first = plugin.create_subscribe(
+        {
+            "requestId": 500,
+            "mediaType": "MOVIE",
+            "tmdbId": 1545621,
+            "title": "名侦探柯南：高速公路的堕天使",
+            "year": 2026,
+            "bestVersion": False,
+        },
+        auth,
+    )
+    assert first["success"] is True
+    assert first["action"] == "CREATED"
+    sub_id = first["mpSubscribeId"]
+
+    # 再次提交洗版 + 4K/规则组：应触发 update 将已有订阅升级为 best_version=1 并写入过滤字段
+    upgraded = plugin.create_subscribe(
+        {
+            "requestId": 501,
+            "mediaType": "MOVIE",
+            "tmdbId": 1545621,
+            "title": "名侦探柯南：高速公路的堕天使",
+            "year": 2026,
+            "bestVersion": True,
+            "resolution": "4K|2160p|x2160",
+            "quality": "Blu-?Ray",
+            "effect": "[\\s.]+HDR[\\s.]+|HDR10|HDR10\\+",
+            "include": "中字",
+            "exclude": "枪版",
+            "filterGroups": ["V3高码率4K"],
+        },
+        auth,
+    )
+    assert upgraded["success"] is True
+    assert upgraded["action"] == "UPDATED"
+    assert upgraded["mpSubscribeId"] == sub_id
+    stored = doubles.subscribes_store[sub_id]
+    assert stored.best_version == 1
+    assert stored.resolution == "4K|2160p|x2160"
+    assert stored.quality == "Blu-?Ray"
+    assert stored.effect == "[\\s.]+HDR[\\s.]+|HDR10|HDR10\\+"
+    assert stored.include == "中字"
+    assert stored.exclude == "枪版"
+    assert stored.filter_groups == ["V3高码率4K"]
