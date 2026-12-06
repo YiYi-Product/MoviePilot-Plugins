@@ -88,17 +88,33 @@ try:
 except ImportError:  # pragma: no cover - 兼容不同 MoviePilot 宿主模块路径
     from app.db.oper.subscribe import SubscribeOper
 
+try:
+    from app.db.mediaserver_oper import MediaServerOper
+except ImportError:  # pragma: no cover - 兼容不同 MoviePilot 宿主模块路径
+    try:
+        from app.db.oper.mediaserver import MediaServerOper
+    except ImportError:
+        MediaServerOper = None
+
+try:
+    from app.chain.mediaserver import lock as mediaserver_sync_lock
+except ImportError:  # pragma: no cover - 兼容精简宿主环境
+    mediaserver_sync_lock = None
+
 API_BASE = "/api/media/integrations/moviepilot"
 STATE_KEY = "connection"
 SUBSCRIPTIONS_KEY = "subscriptions"
-PROTOCOL_VERSION = 5
-CAPABILITIES = ["media_server", "subscribe", "download", "torrent_upload", "subscribe_filters"]
+PROTOCOL_VERSION = 6
+CAPABILITIES = ["media_server", "subscribe", "download", "torrent_upload", "subscribe_filters", "mediaserver_sync"]
 MAX_TRACKED_SUBSCRIPTIONS = 2000
 MAX_SEARCH_SESSIONS = 32
 SEARCH_SESSION_TTL_SECONDS = 900
 MAX_SEARCH_RESULTS = 100
 MAX_TORRENT_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FILTER_GROUPS = 20
+MAX_SYNC_ITEMS = 200
+MAX_SYNC_SEASONS = 200
+MAX_SYNC_EPISODES_PER_SEASON = 2000
 
 
 class IntegrationError(ValueError):
@@ -111,7 +127,7 @@ class YiYiMedia(_PluginBase):
     plugin_name = "YiYi Media"
     plugin_desc = "双向配对授权、自动添加 YiYi Media 媒体服务器并联动处理求片订阅、缺集直连下载与审核种子投递。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "YiYi-Product"
     author_url = "https://github.com/YiYi-Product"
     plugin_config_prefix = "yiyimedia_"
@@ -205,6 +221,11 @@ class YiYiMedia(_PluginBase):
             """按下载任务 hash 批量查询 MoviePilot 下载进度与状态"""
             return self.query_downloads(payload, authorization)
 
+        def sync_mediaserver_items_callback(payload: Dict[str, Any] = Body(...),
+                                            authorization=Depends(self.verify_integration_key)):
+            """接收 YiYi 媒体库增量同步条目，精准写入 MoviePilot 本地 mediaserveritem 缓存"""
+            return self.sync_mediaserver_items(payload, authorization)
+
         return [
             {"path": "/ping", "endpoint": ping_callback, "methods": ["GET"],
              "summary": "YiYi 双向连通验证", "allow_anonymous": True},
@@ -226,6 +247,8 @@ class YiYiMedia(_PluginBase):
              "summary": "YiYi 投递已审核种子文件至 MoviePilot 下载", "allow_anonymous": True},
             {"path": "/downloads/query", "endpoint": query_downloads_callback, "methods": ["POST"],
              "summary": "YiYi 批量查询种子下载任务状态", "allow_anonymous": True},
+            {"path": "/mediaserver/sync-items", "endpoint": sync_mediaserver_items_callback, "methods": ["POST"],
+             "summary": "YiYi 增量更新媒体库本地同步数据", "allow_anonymous": True},
         ]
 
     def verify_integration_key(self, key: Optional[str] = Header(default=None, alias="X-YiYi-Integration-Key")):
@@ -257,6 +280,272 @@ class YiYiMedia(_PluginBase):
             self._validate_callback(authorization)
             self._clear_binding("双方授权已解除")
             return {"success": True}
+
+    def sync_mediaserver_items(self, payload: Dict[str, Any], authorization: Optional[tuple] = None) -> dict:
+        """增量更新插件托管媒体服务器在 MoviePilot 本地 mediaserveritem 表的条目与季集缓存"""
+        with self._state_lock:
+            self._validate_callback(authorization)
+            state = self.get_data(STATE_KEY) or {}
+            instance_id = state.get("instance_id")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+        raw_items = payload.get("items")
+        if raw_items is None:
+            raw_items = []
+        if not isinstance(raw_items, list):
+            raise HTTPException(status_code=400, detail="items 必须是数组")
+        if len(raw_items) > MAX_SYNC_ITEMS:
+            raise HTTPException(status_code=400, detail=f"单次增量同步条目不能超过 {MAX_SYNC_ITEMS} 条")
+        if not raw_items:
+            return {
+                "success": True,
+                "action": "NOOP",
+                "serverName": "",
+                "totalCount": 0,
+                "upsertedCount": 0,
+                "createdCount": 0,
+                "updatedCount": 0,
+                "skippedCount": 0,
+                "message": "无待同步条目",
+            }
+        if MediaServerOper is None:
+            return {
+                "success": False,
+                "action": "UNSUPPORTED",
+                "serverName": "",
+                "totalCount": len(raw_items),
+                "upsertedCount": 0,
+                "createdCount": 0,
+                "updatedCount": 0,
+                "skippedCount": len(raw_items),
+                "message": "当前 MoviePilot 运行环境不支持本地媒体库同步写入",
+            }
+
+        managed = self._find_managed_server(instance_id)
+        server_name = str((managed or {}).get("name") or "").strip()
+        if not managed or not managed.get("enabled") or not server_name:
+            return {
+                "success": True,
+                "action": "SERVER_DISABLED",
+                "serverName": server_name,
+                "totalCount": len(raw_items),
+                "upsertedCount": 0,
+                "createdCount": 0,
+                "updatedCount": 0,
+                "skippedCount": len(raw_items),
+                "message": "YiYi 媒体服务器未启用，已跳过增量同步",
+            }
+
+        raw_sync_libs = managed.get("sync_libraries") or []
+        sync_libs = {str(lib).strip() for lib in raw_sync_libs if str(lib).strip()} if isinstance(raw_sync_libs, (list, tuple, set)) else set()
+        sync_all = (not sync_libs) or ("all" in sync_libs)
+        is_v3_host = MediaSource is not None
+        # MoviePilot V2 的 MediaServerChain.sync() 按驱动类型（emby）写 mediaserveritem.server，
+        # 而 V3 按配置服务器名称（server_name）隔离并过滤；两者必须分别对齐，避免与全量同步产生重复行。
+        row_server = server_name if is_v3_host else (str(managed.get("type") or "emby").strip() or "emby")
+
+        prepared: List[Dict[str, Any]] = []
+        skipped_count = 0
+        for entry in raw_items:
+            row = self._build_mediaserver_sync_row(entry, row_server, sync_all, sync_libs, is_v3_host)
+            if row is None:
+                skipped_count += 1
+                continue
+            prepared.append(row)
+
+        if not prepared:
+            return {
+                "success": True,
+                "action": "FILTERED",
+                "serverName": server_name,
+                "totalCount": len(raw_items),
+                "upsertedCount": 0,
+                "createdCount": 0,
+                "updatedCount": 0,
+                "skippedCount": skipped_count,
+                "message": "受影响条目不在当前勾选的同步媒体库范围内，已跳过",
+            }
+
+        acquired = self._acquire_mediaserver_sync_lock(timeout=10.0)
+        if not acquired:
+            return {
+                "success": True,
+                "action": "SYNC_BUSY",
+                "serverName": server_name,
+                "totalCount": len(raw_items),
+                "upsertedCount": 0,
+                "createdCount": 0,
+                "updatedCount": 0,
+                "skippedCount": len(raw_items),
+                "message": "MoviePilot 正在执行媒体库全量同步，本次增量更新已跳过",
+            }
+        created_count = 0
+        updated_count = 0
+        try:
+            # 拿到锁后再确认连接仍有效，避免解除绑定或切换实例后写入残留数据。
+            with self._state_lock:
+                self._validate_callback(authorization)
+            oper = MediaServerOper()
+            sync_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+            for row in prepared:
+                row["lst_mod_date"] = sync_time
+                created = oper.upsert(**row)
+                if created:
+                    created_count += 1
+                else:
+                    updated_count += 1
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return {
+                "success": False,
+                "action": "FAILED",
+                "serverName": server_name,
+                "totalCount": len(raw_items),
+                "upsertedCount": created_count + updated_count,
+                "createdCount": created_count,
+                "updatedCount": updated_count,
+                "skippedCount": skipped_count,
+                "message": self._sanitize_message(str(exc)) or "写入 MoviePilot 媒体库同步缓存失败",
+            }
+        finally:
+            self._release_mediaserver_sync_lock()
+
+        upserted_count = created_count + updated_count
+        logger.info(
+            f"YiYi Media：已增量更新媒体服务器 {server_name} 本地同步数据 {upserted_count} 条"
+            f"（新增 {created_count}，更新 {updated_count}，跳过 {skipped_count}）"
+        )
+        return {
+            "success": True,
+            "action": "SYNCED",
+            "serverName": server_name,
+            "totalCount": len(raw_items),
+            "upsertedCount": upserted_count,
+            "createdCount": created_count,
+            "updatedCount": updated_count,
+            "skippedCount": skipped_count,
+            "message": f"已增量同步 {upserted_count} 条媒体库记录（新增 {created_count}，更新 {updated_count}）",
+        }
+
+    def _find_managed_server(self, instance_id: Optional[str]) -> Optional[dict]:
+        if not instance_id:
+            return None
+        servers = self.systemconfig.get(SystemConfigKey.MediaServers) or []
+        for server in servers:
+            if isinstance(server, dict) and server.get("config", {}).get("yiyi_instance_id") == instance_id:
+                return server
+        return None
+
+    @classmethod
+    def _build_mediaserver_sync_row(
+        cls,
+        entry: Any,
+        server_name: str,
+        sync_all: bool,
+        sync_libs: set,
+        is_v3_host: bool,
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(entry, dict):
+            return None
+        item_id = str(entry.get("itemId") or "").strip()
+        if not item_id or len(item_id) > 128:
+            return None
+        library_id = str(entry.get("libraryId") or "").strip() or None
+        if library_id and len(library_id) > 128:
+            library_id = library_id[:128]
+        if not sync_all and (not library_id or library_id not in sync_libs):
+            return None
+
+        raw_type = str(entry.get("mediaType") or "").strip().upper()
+        if raw_type in ("TV", "SERIES", "SHOW", "电视剧"):
+            item_type = "电视剧"
+        elif raw_type in ("MOVIE", "FILM", "电影"):
+            item_type = "电影"
+        else:
+            return None
+
+        title = cls._sanitize_text(entry.get("title"), 300)
+        if not title:
+            return None
+        original_title = cls._sanitize_text(entry.get("originalTitle"), 300) or title
+        year_val = cls._optional_int(entry.get("year"))
+        year_str = str(year_val) if (year_val is not None and 1800 <= year_val <= 2200) else None
+        tmdb_id = cls._optional_int(entry.get("tmdbId"))
+        if tmdb_id is not None and tmdb_id <= 0:
+            tmdb_id = None
+        raw_imdb = str(entry.get("imdbId") or "").strip()
+        imdb_id = raw_imdb[:64] if raw_imdb else None
+        raw_tvdb = str(entry.get("tvdbId") or "").strip()
+        tvdb_id = raw_tvdb[:64] if raw_tvdb else None
+        season_info = cls._parse_season_info(entry.get("seasonInfo")) if item_type == "电视剧" else {}
+
+        row: Dict[str, Any] = {
+            "server": server_name,
+            "library": library_id,
+            "item_id": item_id,
+            "item_type": item_type,
+            "title": title,
+            "original_title": original_title,
+            "year": year_str,
+            "path": None,
+            "seasoninfo": season_info,
+            "note": None,
+        }
+        if is_v3_host:
+            if tmdb_id is not None:
+                row["media_source"] = "themoviedb"
+                row["media_id"] = str(tmdb_id)
+            elif imdb_id is not None:
+                row["media_source"] = "imdb"
+                row["media_id"] = imdb_id
+            else:
+                row["media_source"] = None
+                row["media_id"] = None
+        else:
+            row["tmdbid"] = tmdb_id
+            row["imdbid"] = imdb_id
+            row["tvdbid"] = tvdb_id
+        return row
+
+    @classmethod
+    def _parse_season_info(cls, raw: Any) -> Dict[int, List[int]]:
+        if not isinstance(raw, dict):
+            return {}
+        parsed: Dict[int, List[int]] = {}
+        for raw_season, raw_episodes in raw.items():
+            season = cls._optional_int(raw_season)
+            if season is None or season < 0:
+                continue
+            eps = set()
+            if isinstance(raw_episodes, (list, tuple, set)):
+                for raw_ep in raw_episodes:
+                    ep = cls._optional_int(raw_ep)
+                    if ep is not None and ep > 0:
+                        eps.add(ep)
+                    if len(eps) >= MAX_SYNC_EPISODES_PER_SEASON:
+                        break
+            parsed[season] = sorted(eps)
+            if len(parsed) >= MAX_SYNC_SEASONS:
+                break
+        return parsed
+
+    @staticmethod
+    def _acquire_mediaserver_sync_lock(timeout: float = 10.0) -> bool:
+        if mediaserver_sync_lock is None or not hasattr(mediaserver_sync_lock, "acquire"):
+            return True
+        try:
+            return bool(mediaserver_sync_lock.acquire(timeout=timeout))
+        except TypeError:
+            return bool(mediaserver_sync_lock.acquire(False))
+
+    @staticmethod
+    def _release_mediaserver_sync_lock():
+        if mediaserver_sync_lock is not None and hasattr(mediaserver_sync_lock, "release"):
+            try:
+                mediaserver_sync_lock.release()
+            except RuntimeError:
+                pass
 
     @staticmethod
     def _tmdb_media_source() -> Any:
@@ -1828,7 +2117,7 @@ class YiYiMedia(_PluginBase):
         self._require_ok(response)
         data = response.json()
         connection_id = data.get("connectionId", "")
-        if not re.fullmatch(r"[a-f0-9-]{36}", connection_id) or data.get("protocolVersion") not in (1, 2, 3, 4, 5):
+        if not re.fullmatch(r"[a-f0-9-]{36}", connection_id) or data.get("protocolVersion") not in (1, 2, 3, 4, 5, 6):
             raise IntegrationError("不支持的配对协议")
         with self._state_lock:
             if not self._current(generation):

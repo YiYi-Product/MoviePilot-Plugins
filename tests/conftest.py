@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 import sys
+import threading
 import types
 from enum import Enum
 from pathlib import Path
@@ -120,11 +121,23 @@ def plugin_module(monkeypatch):
             return list(self.list_torrents_items)
 
     history_store = {}
+    mediaserver_items = {}
+    mediaserver_upsert_calls = []
+    mediaserver_lock = threading.Lock()
 
     class DownloadHistoryOper:
         """隔离的下载历史查询替身"""
         def get_by_hash(self, download_hash):
             return history_store.get(download_hash)
+
+    class MediaServerOper:
+        """隔离的 MoviePilot v2 媒体服务器同步表替身"""
+        def upsert(self, **kwargs):
+            mediaserver_upsert_calls.append(copy.deepcopy(kwargs))
+            key = (kwargs.get("server"), kwargs.get("item_id"))
+            existed = key in mediaserver_items
+            mediaserver_items[key] = copy.deepcopy(kwargs)
+            return not existed
 
     subscribe_updates = []
 
@@ -235,8 +248,10 @@ def plugin_module(monkeypatch):
         "app.chain.subscribe": {"SubscribeChain": SubscribeChain},
         "app.chain.search": {"SearchChain": SearchChain},
         "app.chain.download": {"DownloadChain": DownloadChain},
+        "app.chain.mediaserver": {"lock": mediaserver_lock},
         "app.db.subscribe_oper": {"SubscribeOper": SubscribeOper},
         "app.db.downloadhistory_oper": {"DownloadHistoryOper": DownloadHistoryOper},
+        "app.db.mediaserver_oper": {"MediaServerOper": MediaServerOper},
         "app.log": {"logger": SimpleNamespace(info=lambda *args: None)},
         "app.plugins": {"_PluginBase": PluginBase},
         "app.schemas": {"ConfigChangeEventData": ConfigChangeEventData, "NotExistMediaInfo": NotExistMediaInfo},
@@ -269,6 +284,9 @@ def plugin_module(monkeypatch):
         download_single_calls=download_single_calls,
         batch_download_calls=batch_download_calls,
         history_store=history_store,
+        mediaserver_items=mediaserver_items,
+        mediaserver_upsert_calls=mediaserver_upsert_calls,
+        mediaserver_lock=mediaserver_lock,
         SystemConfigKey=SystemConfigKey,
         MediaType=MediaType,
         Event=Event,
@@ -377,6 +395,9 @@ def load_v3_host_plugin(monkeypatch):
         download_single_calls = []
         batch_download_calls = []
         history_store = {}
+        mediaserver_items = {}
+        mediaserver_upsert_calls = []
+        mediaserver_lock = threading.Lock()
         registered_handlers = []
 
         def register_event(types_or_type):
@@ -499,6 +520,30 @@ def load_v3_host_plugin(monkeypatch):
         class DownloadHistoryOper:
             def get_by_hash(self, download_hash):
                 return history_store.get(download_hash)
+
+        class MediaServerOper:
+            """严格校验 MoviePilot V3 mediaserveritem 字段与 media_identity 约束的替身"""
+            v3_columns = {
+                "server", "library", "item_id", "item_type", "title", "original_title",
+                "year", "media_source", "media_id", "path", "seasoninfo", "note", "lst_mod_date",
+            }
+
+            def upsert(self, **kwargs):
+                cleaned = {k: v for k, v in kwargs.items() if k in self.v3_columns}
+                src = cleaned.get("media_source")
+                mid = cleaned.get("media_id")
+                if (src is None) != (mid is None):
+                    raise ValueError("media_source 与 media_id 必须同时为空或同时非空")
+                if src is not None:
+                    if not isinstance(src, str) or src != src.strip().lower() or not src.strip():
+                        raise ValueError("media_source 必须是规范小写字符串")
+                    if not isinstance(mid, str) or not mid.strip() or mid.strip() == "0":
+                        raise ValueError("media_id 必须是非零非空字符串")
+                mediaserver_upsert_calls.append(copy.deepcopy(cleaned))
+                key = (cleaned.get("server"), cleaned.get("item_id"))
+                existed = key in mediaserver_items
+                mediaserver_items[key] = copy.deepcopy(cleaned)
+                return not existed
 
         class SubscribeOper:
             def list(self, state=None):
@@ -678,10 +723,13 @@ def load_v3_host_plugin(monkeypatch):
             "app.chain.search": {"SearchChain": SearchChain},
             "app.chain.download": {"DownloadChain": DownloadChain},
             "app.chain.media": {"MediaChain": MediaChain},
+            "app.chain.mediaserver": {"lock": mediaserver_lock},
             "app.db.oper.subscribe": {"SubscribeOper": SubscribeOper},
             "app.db.oper.downloadhistory": {"DownloadHistoryOper": DownloadHistoryOper},
+            "app.db.oper.mediaserver": {"MediaServerOper": MediaServerOper},
             "app.db.subscribe_oper": {"SubscribeOper": SubscribeOper},
             "app.db.downloadhistory_oper": {"DownloadHistoryOper": DownloadHistoryOper},
+            "app.db.mediaserver_oper": {"MediaServerOper": MediaServerOper},
             "app.schemas": {"ConfigChangeEventData": ConfigChangeEventData, "NotExistMediaInfo": NotExistMediaInfo},
             "app.schemas.types": {
                 "SystemConfigKey": SystemConfigKey,
@@ -716,6 +764,9 @@ def load_v3_host_plugin(monkeypatch):
             download_single_calls=download_single_calls,
             batch_download_calls=batch_download_calls,
             history_store=history_store,
+            mediaserver_items=mediaserver_items,
+            mediaserver_upsert_calls=mediaserver_upsert_calls,
+            mediaserver_lock=mediaserver_lock,
             SystemConfigKey=SystemConfigKey,
             MediaSource=MediaSource,
             MediaType=MediaType,

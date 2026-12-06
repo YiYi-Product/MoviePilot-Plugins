@@ -323,11 +323,12 @@ def test_subscribe_endpoints_create_attach_query_and_cancel(plugin, plugin_modul
     with TestClient(app) as client:
         ping = client.get("/ping", headers={"X-YiYi-Integration-Key": key})
         assert ping.status_code == 200
-        assert ping.json()["protocolVersion"] == 5
+        assert ping.json()["protocolVersion"] == 6
         assert "subscribe" in ping.json()["capabilities"]
         assert "download" in ping.json()["capabilities"]
         assert "torrent_upload" in ping.json()["capabilities"]
         assert "subscribe_filters" in ping.json()["capabilities"]
+        assert "mediaserver_sync" in ping.json()["capabilities"]
 
         assert client.post("/subscribes", json={"mediaType": "TV", "tmdbId": 1399, "title": "权力的游戏", "season": 2}).status_code == 401
 
@@ -1171,3 +1172,224 @@ def test_subscribe_filters_and_options_v3_host(load_v3_host_plugin, monkeypatch,
     assert stored.include == "中字"
     assert stored.exclude == "枪版"
     assert stored.filter_groups == ["V3高码率4K"]
+
+
+def test_mediaserver_incremental_sync_v2_endpoint(plugin, plugin_module, monkeypatch):
+    """协议 v6：增量更新本地 mediaserveritem 缓存，遵循 sync_libraries、服务器开关及全量锁协调"""
+    install_request(monkeypatch, plugin)
+    plugin.synchronize()
+    key = plugin.get_data("connection")["callback_key"]
+    doubles = plugin_module._test_doubles
+
+    app = FastAPI()
+    for api in plugin.get_api():
+        api = dict(api)
+        api.pop("allow_anonymous")
+        app.add_api_route(**api)
+
+    with TestClient(app) as client:
+        # 1. 未带独立密钥拒绝
+        unauth = client.post("/mediaserver/sync-items", json={"items": []})
+        assert unauth.status_code == 401
+
+        # 2. 首次新增剧集与电影，正确写入 V2 字段（tmdbid/imdbid/seasoninfo）
+        first = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={
+                "reason": "incremental_sync",
+                "items": [
+                    {
+                        "itemId": "agg-101-l3",
+                        "libraryId": "library-3",
+                        "mediaType": "TV",
+                        "title": "庆余年",
+                        "originalTitle": "庆余年",
+                        "year": 2019,
+                        "tmdbId": 93112,
+                        "imdbId": "tt11216922",
+                        "seasonInfo": {"1": [1, 2, 3, 2], "2": [1]},
+                    },
+                    {
+                        "itemId": "agg-202-l1",
+                        "libraryId": "library-1",
+                        "mediaType": "MOVIE",
+                        "title": "流浪地球2",
+                        "year": 2023,
+                        "tmdbId": 842675,
+                    },
+                ],
+            },
+        )
+        assert first.status_code == 200
+        body = first.json()
+        assert body["success"] is True
+        assert body["action"] == "SYNCED"
+        assert body["serverName"] == "YiYi"
+        assert body["upsertedCount"] == 2
+        assert body["createdCount"] == 2
+        assert body["updatedCount"] == 0
+        tv_row = doubles.mediaserver_items[("emby", "agg-101-l3")]
+        assert tv_row["library"] == "library-3"
+        assert tv_row["item_type"] == "电视剧"
+        assert tv_row["tmdbid"] == 93112
+        assert tv_row["imdbid"] == "tt11216922"
+        assert tv_row["year"] == "2019"
+        assert tv_row["seasoninfo"] == {1: [1, 2, 3], 2: [1]}
+        movie_row = doubles.mediaserver_items[("emby", "agg-202-l1")]
+        assert movie_row["item_type"] == "电影"
+        assert movie_row["seasoninfo"] == {}
+
+        # 3. 再次推送同一部剧新增集数，走更新分支并覆盖最新季集
+        second = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={
+                "items": [
+                    {
+                        "itemId": "agg-101-l3",
+                        "libraryId": "library-3",
+                        "mediaType": "TV",
+                        "title": "庆余年",
+                        "year": 2019,
+                        "tmdbId": 93112,
+                        "seasonInfo": {"1": [1, 2, 3, 4], "2": [1, 2]},
+                    },
+                ],
+            },
+        )
+        assert second.status_code == 200
+        assert second.json()["createdCount"] == 0
+        assert second.json()["updatedCount"] == 1
+        assert doubles.mediaserver_items[("emby", "agg-101-l3")]["seasoninfo"] == {1: [1, 2, 3, 4], 2: [1, 2]}
+
+        # 4. 尊重 sync_libraries 过滤：仅勾选 library-3 时跳过 library-1
+        plugin.servers[0]["sync_libraries"] = ["library-3"]
+        filtered = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={
+                "items": [
+                    {
+                        "itemId": "agg-303-l1",
+                        "libraryId": "library-1",
+                        "mediaType": "MOVIE",
+                        "title": "未勾选库的电影",
+                        "tmdbId": 12345,
+                    },
+                ],
+            },
+        )
+        assert filtered.status_code == 200
+        assert filtered.json()["action"] == "FILTERED"
+        assert filtered.json()["upsertedCount"] == 0
+        assert ("emby", "agg-303-l1") not in doubles.mediaserver_items
+
+        # 5. 全量同步锁被占用时返回 SYNC_BUSY 且不写脏数据
+        plugin.servers[0]["sync_libraries"] = ["all"]
+        monkeypatch.setattr(plugin_module.YiYiMedia, "_acquire_mediaserver_sync_lock", staticmethod(lambda timeout=10.0: False))
+        busy = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={
+                "items": [
+                    {
+                        "itemId": "agg-404-l3",
+                        "libraryId": "library-3",
+                        "mediaType": "MOVIE",
+                        "title": "全量同步期间跳过",
+                        "tmdbId": 99999,
+                    },
+                ],
+            },
+        )
+        assert busy.status_code == 200
+        assert busy.json()["action"] == "SYNC_BUSY"
+        assert ("emby", "agg-404-l3") not in doubles.mediaserver_items
+
+        # 6. 媒体服务器被停用时返回 SERVER_DISABLED
+        plugin.servers[0]["enabled"] = False
+        disabled = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={"items": [{"itemId": "agg-505-l3", "libraryId": "library-3", "mediaType": "MOVIE", "title": "测试"}]},
+        )
+        assert disabled.status_code == 200
+        assert disabled.json()["action"] == "SERVER_DISABLED"
+
+        # 7. 超出单次批量上限返回 400
+        too_many = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={"items": [{"itemId": f"agg-{i}-l1", "mediaType": "MOVIE", "title": f"M{i}"} for i in range(201)]},
+        )
+        assert too_many.status_code == 400
+
+
+@pytest.mark.parametrize("plugin_rel_path", [
+    "plugins.v3/yiyimedia/__init__.py",
+    "plugins.v2/yiyimedia/__init__.py",
+])
+def test_mediaserver_incremental_sync_v3_host(load_v3_host_plugin, monkeypatch, plugin_rel_path):
+    """V3 宿主下写入规范统一媒体身份（media_source/media_id），同时覆盖 TMDB、IMDb 与无身份回退"""
+    module, plugin = load_v3_host_plugin(plugin_rel_path)
+    doubles = module._test_doubles
+    install_request(monkeypatch, plugin)
+    plugin.synchronize()
+    auth = plugin.verify_integration_key(plugin.get_data("connection")["callback_key"])
+
+    ping_res = plugin.ping(auth)
+    assert ping_res["protocolVersion"] == 6
+    assert "mediaserver_sync" in ping_res["capabilities"]
+
+    res = plugin.sync_mediaserver_items(
+        {
+            "reason": "incremental_sync",
+            "items": [
+                {
+                    "itemId": "agg-701-l2",
+                    "libraryId": "library-2",
+                    "mediaType": "TV",
+                    "title": "三体",
+                    "originalTitle": "三体",
+                    "year": 2023,
+                    "tmdbId": 157741,
+                    "imdbId": "tt20242042",
+                    "seasonInfo": {"1": [1, 2, 3, 4, 5]},
+                },
+                {
+                    "itemId": "agg-702-l2",
+                    "libraryId": "library-2",
+                    "mediaType": "MOVIE",
+                    "title": "无TMDB有IMDb电影",
+                    "year": 2024,
+                    "imdbId": "tt1234567",
+                },
+                {
+                    "itemId": "agg-703-l2",
+                    "libraryId": "library-2",
+                    "mediaType": "MOVIE",
+                    "title": "纯标题电影",
+                    "year": 2025,
+                },
+            ],
+        },
+        auth,
+    )
+    assert res["success"] is True
+    assert res["action"] == "SYNCED"
+    assert res["upsertedCount"] == 3
+    assert res["createdCount"] == 3
+
+    tv_item = doubles.mediaserver_items[("YiYi", "agg-701-l2")]
+    assert tv_item["media_source"] == "themoviedb"
+    assert tv_item["media_id"] == "157741"
+    assert tv_item["seasoninfo"] == {1: [1, 2, 3, 4, 5]}
+
+    imdb_item = doubles.mediaserver_items[("YiYi", "agg-702-l2")]
+    assert imdb_item["media_source"] == "imdb"
+    assert imdb_item["media_id"] == "tt1234567"
+
+    title_only = doubles.mediaserver_items[("YiYi", "agg-703-l2")]
+    assert title_only["media_source"] is None
+    assert title_only["media_id"] is None
