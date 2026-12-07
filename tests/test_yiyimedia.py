@@ -126,11 +126,15 @@ def test_system_name_updates_existing_server_and_preserves_settings(plugin, monk
     assert plugin.events == []
 
 
-@pytest.mark.parametrize("branding_response", [
-    None, response(status=503), response({}), response({"systemName": "  "}), response({"systemName": 42}),
+@pytest.mark.parametrize("branding_response,transient", [
+    (None, True),
+    (response(status=503), True),
+    (response({}), False),
+    (response({"systemName": "  "}), False),
+    (response({"systemName": 42}), False),
 ])
-def test_missing_system_name_preserves_server_and_retries(plugin, monkeypatch, branding_response):
-    """名称读取失败不创建默认服务器，也不覆盖已保存的服务器或丢弃授权"""
+def test_missing_system_name_preserves_server_and_retries(plugin, monkeypatch, branding_response, transient):
+    """名称读取失败不创建默认服务器，也不覆盖已保存的服务器或丢弃授权；瞬时故障在已连接态触发防抖"""
     install_request(monkeypatch, plugin)
     plugin.synchronize()
     state = plugin.get_data("connection")
@@ -145,13 +149,18 @@ def test_missing_system_name_preserves_server_and_retries(plugin, monkeypatch, b
     plugin.synchronize()
     assert plugin.servers == servers
     assert plugin.get_data("connection") == state
-    assert plugin.get_data("status") != "双向连接成功"
+    if transient:
+        assert plugin.get_data("status") == "双向连接成功"
+    else:
+        assert plugin.get_data("status") != "双向连接成功"
     plugin.servers = []
     plugin.synchronize()
     assert plugin.servers == []
+    assert plugin.get_data("status") != "双向连接成功"
     install_request(monkeypatch, plugin)
     plugin.synchronize()
     assert plugin.servers[0]["name"] == "YiYi"
+    assert plugin.get_data("status") == "双向连接成功"
 
 
 def test_generated_name_collision_preserves_all_servers(plugin, monkeypatch):
@@ -1393,3 +1402,174 @@ def test_mediaserver_incremental_sync_v3_host(load_v3_host_plugin, monkeypatch, 
     title_only = doubles.mediaserver_items[("YiYi", "agg-703-l2")]
     assert title_only["media_source"] is None
     assert title_only["media_id"] is None
+
+
+@pytest.mark.parametrize("plugin_rel_path", [
+    "plugins.v2/yiyimedia/__init__.py",
+    "plugins.v3/yiyimedia/__init__.py",
+])
+def test_http_session_keepalive_and_transient_retry_resets_session(load_v3_host_plugin, monkeypatch, plugin_rel_path):
+    """正常请求复用持久 Session，瞬时不可达或 503 重试前关闭并重建 Session，401 不重试"""
+    module, _ = load_v3_host_plugin(plugin_rel_path)
+    created_sessions = []
+    seen_clients = []
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self.closed = False
+            created_sessions.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(module, "requests", SimpleNamespace(Session=FakeSession))
+    monkeypatch.setattr(module, "REQUEST_RETRY_DELAY_SECONDS", 0)
+    module.YiYiMedia._reset_http_session()
+
+    outcomes = [
+        response({"ok": True}, 200),
+        response({"success": True}, 200),
+        None,
+        response({"ok": True}, 200),
+        response({"error": "bad gateway"}, 503),
+        response({"ok": True}, 200),
+        response({"error": "unauthorized"}, 401),
+    ]
+
+    class FakeRequestUtils:
+        def __init__(self, timeout=None, session=None):
+            self.timeout = timeout
+            self.session = session
+            seen_clients.append((timeout, session))
+
+        def get_res(self, **kwargs):
+            if self.session is not None and kwargs.get("headers"):
+                # 模拟旧版实现可能污染 session.headers，验证插件会主动清理凭据头
+                self.session.headers.update(kwargs["headers"])
+            return outcomes.pop(0)
+
+        def post_res(self, **kwargs):
+            return outcomes.pop(0)
+
+    monkeypatch.setattr(module, "RequestUtils", FakeRequestUtils)
+
+    # 1. 连续成功请求复用同一个 Session，且 /activate 使用更长超时，不泄露集成密钥头
+    r1 = module.YiYiMedia._request("GET", "https://yiyi.example.com/status", key="secret-k")
+    r2 = module.YiYiMedia._request("POST", "https://yiyi.example.com/client/x/activate", key="secret-k")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert len(created_sessions) == 1
+    assert seen_clients[0] == (12, created_sessions[0])
+    assert seen_clients[1] == (20, created_sessions[0])
+    assert "X-YiYi-Integration-Key" not in created_sessions[0].headers
+
+    # 2. 首次 None（不可达）关闭旧 Session 并新建 Session 重试成功
+    r3 = module.YiYiMedia._request("GET", "https://yiyi.example.com/status", key="secret-k")
+    assert r3.status_code == 200
+    assert created_sessions[0].closed is True
+    assert len(created_sessions) == 2
+    assert seen_clients[3][1] is created_sessions[1]
+
+    # 3. 首次 503 关闭旧 Session 并新建 Session 重试成功
+    r4 = module.YiYiMedia._request("GET", "https://yiyi.example.com/status", key="secret-k")
+    assert r4.status_code == 200
+    assert created_sessions[1].closed is True
+    assert len(created_sessions) == 3
+
+    # 4. 401 确定性失败不重试且不丢弃健康连接
+    before_calls = len(seen_clients)
+    r5 = module.YiYiMedia._request("GET", "https://yiyi.example.com/status", key="secret-k")
+    assert r5.status_code == 401
+    assert len(seen_clients) == before_calls + 1
+    assert created_sessions[2].closed is False
+    module.YiYiMedia._reset_http_session()
+
+
+@pytest.mark.parametrize("plugin_rel_path", [
+    "plugins.v2/yiyimedia/__init__.py",
+    "plugins.v3/yiyimedia/__init__.py",
+])
+def test_transient_failure_debounce_and_async_ping_cache(load_v3_host_plugin, monkeypatch, plugin_rel_path):
+    """已连接状态对单次瞬时波动防抖，/ping 走异步内存快照不查库，sync-items 快速让锁"""
+    import inspect
+
+    module, plugin = load_v3_host_plugin(plugin_rel_path)
+
+    # 1. /ping 路由本身为 async def
+    ping_route = next(api for api in plugin.get_api() if api["path"] == "/ping")
+    assert inspect.iscoroutinefunction(ping_route["endpoint"])
+
+    # 2. 初次连接失败不做防抖，立刻展示错误状态
+    monkeypatch.setattr(plugin, "_request", lambda method, url, key=None, payload=None: (
+        response({"success": False}) if url.endswith("/activate") else successful_request(method, url, key, payload)
+    ))
+    plugin.synchronize()
+    assert "尚不能访问" in plugin.get_data("status")
+
+    # 3. 恢复为双向连接成功
+    install_request(monkeypatch, plugin)
+    plugin.synchronize()
+    assert plugin.get_data("status") == "双向连接成功"
+
+    # 4. 已连接后单次网络不可达触发防抖，保持已连接；成功后清零计数
+    monkeypatch.setattr(plugin, "_request", lambda method, url, key=None, payload=None: (
+        None if url.endswith("/status") else successful_request(method, url, key, payload)
+    ))
+    plugin.synchronize()
+    assert plugin.get_data("status") == "双向连接成功"
+
+    install_request(monkeypatch, plugin)
+    plugin.synchronize()
+    assert plugin.get_data("status") == "双向连接成功"
+
+    # 5. 连续两次回调探测失败：第 1 次防抖保持已连接，第 2 次转为异常文案
+    monkeypatch.setattr(plugin, "_request", lambda method, url, key=None, payload=None: (
+        response({"success": False}) if url.endswith("/activate") else successful_request(method, url, key, payload)
+    ))
+    plugin.synchronize()
+    assert plugin.get_data("status") == "双向连接成功"
+    plugin.synchronize()
+    assert "尚不能访问" in plugin.get_data("status")
+
+    # 6. /ping 命中内存快照，不触发 get_data("connection") 数据库查询
+    key = plugin.get_data("connection")["callback_key"]
+    app = FastAPI()
+    for api in plugin.get_api():
+        api = dict(api)
+        api.pop("allow_anonymous")
+        app.add_api_route(**api)
+
+    db_reads = []
+    orig_get_data = plugin.get_data
+
+    def counted_get_data(data_key):
+        db_reads.append(data_key)
+        return orig_get_data(data_key)
+
+    monkeypatch.setattr(plugin, "get_data", counted_get_data)
+    with TestClient(app) as client:
+        res = client.get("/ping", headers={"X-YiYi-Integration-Key": key})
+        assert res.status_code == 200
+        assert res.json()["connectionId"] == CONNECTION_ID
+        assert "connection" not in db_reads
+
+        # 7. sync-items 遇全量同步锁时使用短超时快速返回 SYNC_BUSY
+        captured_timeouts = []
+
+        def fake_acquire(timeout=10.0):
+            captured_timeouts.append(timeout)
+            return False
+
+        monkeypatch.setattr(module.YiYiMedia, "_acquire_mediaserver_sync_lock", staticmethod(fake_acquire))
+        busy = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={"items": [{"itemId": "agg-999-l1", "libraryId": "library-1", "mediaType": "MOVIE", "title": "测试"}]},
+        )
+        assert busy.status_code == 200
+        assert busy.json()["action"] == "SYNC_BUSY"
+        assert captured_timeouts == [0.2]
+
+        # 8. 解除绑定后内存快照同步失效，/ping 立即返回 401
+        assert client.post("/disconnect", headers={"X-YiYi-Integration-Key": key}).status_code == 200
+        assert client.get("/ping", headers={"X-YiYi-Integration-Key": key}).status_code == 401

@@ -8,6 +8,7 @@ import inspect
 import re
 import secrets
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -97,6 +98,11 @@ except ImportError:  # pragma: no cover - 兼容不同 MoviePilot 宿主模块�
         MediaServerOper = None
 
 try:
+    import requests
+except ImportError:  # pragma: no cover - 兼容精简测试环境
+    requests = None
+
+try:
     from app.chain.mediaserver import lock as mediaserver_sync_lock
 except ImportError:  # pragma: no cover - 兼容精简宿主环境
     mediaserver_sync_lock = None
@@ -115,10 +121,21 @@ MAX_FILTER_GROUPS = 20
 MAX_SYNC_ITEMS = 200
 MAX_SYNC_SEASONS = 200
 MAX_SYNC_EPISODES_PER_SEASON = 2000
+REQUEST_TIMEOUT_SECONDS = 12
+ACTIVATE_REQUEST_TIMEOUT_SECONDS = 20
+REQUEST_RETRY_ATTEMPTS = 2
+REQUEST_RETRY_DELAY_SECONDS = 0.4
+TRANSIENT_HTTP_STATUSES = (502, 503, 504)
+TRANSIENT_FAILURE_THRESHOLD = 2
+MEDIASERVER_SYNC_LOCK_TIMEOUT_SECONDS = 0.2
 
 
 class IntegrationError(ValueError):
     """可直接展示给管理员的固定错误信息"""
+
+
+class TransientIntegrationError(IntegrationError):
+    """瞬时网络或远端波动错误，已连接状态下触发防抖"""
 
 
 class YiYiMedia(_PluginBase):
@@ -127,12 +144,14 @@ class YiYiMedia(_PluginBase):
     plugin_name = "YiYi Media"
     plugin_desc = "双向配对授权、自动添加 YiYi Media 媒体服务器并联动处理求片订阅、缺集直连下载与审核种子投递。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "YiYi-Product"
     author_url = "https://github.com/YiYi-Product"
     plugin_config_prefix = "yiyimedia_"
     plugin_order = 30
     auth_level = 1
+    _http_session_lock = threading.Lock()
+    _http_session: Any = None
 
     def __init__(self):
         super().__init__()
@@ -143,6 +162,8 @@ class YiYiMedia(_PluginBase):
         self._state_lock = threading.RLock()
         self._generation = 0
         self._search_cache: Dict[str, Dict[str, Any]] = {}
+        self._cached_state: Optional[Dict[str, Any]] = None
+        self._consecutive_transient_failures = 0
 
     def init_plugin(self, config: Optional[dict] = None):
         """延后建立连接，确保插件回调路由已完成注册"""
@@ -151,6 +172,8 @@ class YiYiMedia(_PluginBase):
             self._generation += 1
             self._config = dict(config or {})
             self._enabled = bool(self._config.get("enabled"))
+            self._consecutive_transient_failures = 0
+            self._cached_state = copy.deepcopy(self.get_data(STATE_KEY) or {}) if self._enabled else None
         if not self._enabled and not self._config.get("disconnect"):
             self._disable_server()
             return
@@ -174,9 +197,13 @@ class YiYiMedia(_PluginBase):
 
     def get_api(self) -> List[Dict[str, Any]]:
         """仅豁免全局 API_TOKEN 检查，所有回调必须通过独立鉴权依赖"""
-        def ping_callback(authorization=Depends(self.verify_integration_key)):
-            """把鉴权时的连接身份传给回调，避免旧请求作用于新绑定"""
-            return self.ping(authorization)
+        async def ping_auth(key: Optional[str] = Header(default=None, alias="X-YiYi-Integration-Key")):
+            """基于内存快照执行鉴权，避免高负载下 ping 阻塞在同步线程池或数据库查询"""
+            return self._verify_integration_key_fast(key)
+
+        async def ping_callback(authorization=Depends(ping_auth)):
+            """在事件循环内直接响应连通探测，降低回调超时率"""
+            return self._ping_fast(authorization)
 
         def disconnect_callback(authorization=Depends(self.verify_integration_key)):
             """仅解除本次鉴权所对应的绑定"""
@@ -251,27 +278,54 @@ class YiYiMedia(_PluginBase):
              "summary": "YiYi 增量更新媒体库本地同步数据", "allow_anonymous": True},
         ]
 
+    def _get_connection_state(self, refresh: bool = False) -> Dict[str, Any]:
+        """优先读取内存连接状态缓存，仅在冷启动或显式刷新时访问持久化存储"""
+        with self._state_lock:
+            if not refresh and self._cached_state is not None:
+                return copy.deepcopy(self._cached_state)
+            state = copy.deepcopy(self.get_data(STATE_KEY) or {})
+            self._cached_state = copy.deepcopy(state)
+            return state
+
+    def _save_connection_state(self, state: Optional[dict]):
+        """同步持久化并原子替换内存连接状态快照（调用方应持有 _state_lock）"""
+        saved = copy.deepcopy(state or {})
+        self.save_data(STATE_KEY, saved)
+        self._cached_state = copy.deepcopy(saved)
+
+    def _verify_integration_key_fast(self, key: Optional[str]) -> tuple:
+        state = self._cached_state
+        if state is None:
+            state = self._get_connection_state()
+        expected = state.get("callback_key", "")
+        connection_id = state.get("connection_id")
+        if (not self._enabled or not connection_id or not key or not expected or len(key) > 128
+                or not hmac.compare_digest(key.encode("utf-8"), expected.encode("utf-8"))):
+            raise HTTPException(status_code=401, detail="YiYi 集成授权无效")
+        return self._generation, connection_id
+
+    def _ping_fast(self, authorization: Optional[tuple] = None) -> dict:
+        state = self._cached_state
+        if state is None:
+            state = self._get_connection_state()
+        if authorization is not None and authorization != (self._generation, state.get("connection_id")):
+            raise HTTPException(status_code=401, detail="连接已变更，请重新验证")
+        return {
+            "instanceId": state.get("instance_id"),
+            "connectionId": state.get("connection_id"),
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": list(CAPABILITIES),
+        }
+
     def verify_integration_key(self, key: Optional[str] = Header(default=None, alias="X-YiYi-Integration-Key")):
         """以常量时间验证插件专属凭据，不接受 MoviePilot 全局密钥"""
         with self._state_lock:
-            state = self.get_data(STATE_KEY) or {}
-            expected = state.get("callback_key", "")
-            if (not self._enabled or not state.get("connection_id") or not key or not expected or len(key) > 128
-                    or not hmac.compare_digest(key.encode("utf-8"), expected.encode("utf-8"))):
-                raise HTTPException(status_code=401, detail="YiYi 集成授权无效")
-            return self._generation, state["connection_id"]
+            return self._verify_integration_key_fast(key)
 
     def ping(self, authorization: Optional[tuple] = None) -> dict:
         """只返回连接标识与能力声明，不返回配置或凭据"""
         with self._state_lock:
-            self._validate_callback(authorization)
-            state = self.get_data(STATE_KEY) or {}
-            return {
-                "instanceId": state.get("instance_id"),
-                "connectionId": state.get("connection_id"),
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": list(CAPABILITIES),
-            }
+            return self._ping_fast(authorization)
 
     def disconnect(self, authorization: Optional[tuple] = None) -> dict:
         """先让在途同步无法恢复旧授权，再清理插件管理的服务器"""
@@ -366,7 +420,7 @@ class YiYiMedia(_PluginBase):
                 "message": "受影响条目不在当前勾选的同步媒体库范围内，已跳过",
             }
 
-        acquired = self._acquire_mediaserver_sync_lock(timeout=10.0)
+        acquired = self._acquire_mediaserver_sync_lock(timeout=MEDIASERVER_SYNC_LOCK_TIMEOUT_SECONDS)
         if not acquired:
             return {
                 "success": True,
@@ -531,7 +585,7 @@ class YiYiMedia(_PluginBase):
         return parsed
 
     @staticmethod
-    def _acquire_mediaserver_sync_lock(timeout: float = 10.0) -> bool:
+    def _acquire_mediaserver_sync_lock(timeout: float = MEDIASERVER_SYNC_LOCK_TIMEOUT_SECONDS) -> bool:
         if mediaserver_sync_lock is None or not hasattr(mediaserver_sync_lock, "acquire"):
             return True
         try:
@@ -2011,7 +2065,7 @@ class YiYiMedia(_PluginBase):
         return cleaned[:240]
 
     def _validate_callback(self, authorization: Optional[tuple]):
-        state = self.get_data(STATE_KEY) or {}
+        state = self._get_connection_state()
         if authorization is not None and authorization != (self._generation, state.get("connection_id")):
             raise HTTPException(status_code=401, detail="连接已变更，请重新验证")
 
@@ -2026,7 +2080,7 @@ class YiYiMedia(_PluginBase):
                 return
             if not self._enabled:
                 return
-            state = self.get_data(STATE_KEY) or {}
+            state = self._get_connection_state(refresh=True)
             base = self._normalize_url(self._config.get("yiyi_url", ""))
             if state.get("yiyi_url") and state["yiyi_url"] != base:
                 raise IntegrationError("请先解除旧绑定，再修改 YiYi 地址")
@@ -2037,7 +2091,7 @@ class YiYiMedia(_PluginBase):
             status = self._request("GET", base + API_BASE + "/client/" + state["connection_id"] + "/status",
                                    key=state["access_key"])
             if status is None:
-                raise IntegrationError("YiYi 暂时无法连接，稍后自动重试")
+                raise TransientIntegrationError("YiYi 暂时无法连接，稍后自动重试")
             if status.status_code in (401, 403):
                 if self._current(generation):
                     self._clear_binding("YiYi 已撤销授权或授权管理员不可用，请重新配对")
@@ -2052,7 +2106,7 @@ class YiYiMedia(_PluginBase):
                     if not self._current(generation):
                         return
                     state["callback_url"] = callback
-                    self.save_data(STATE_KEY, state)
+                    self._save_connection_state(state)
             # 先用查询入口确认协议可用，避免创建一个实际无法使用的服务器。
             server_url = base + API_BASE + "/server/" + state["connection_id"]
             info = self._request("GET", server_url + "/emby/System/Info", key=state["access_key"])
@@ -2076,19 +2130,40 @@ class YiYiMedia(_PluginBase):
             self._require_ok(result)
             if not self._current(generation):
                 return
-            self._set_message("双向连接成功" if result.json().get("success") else
-                              "媒体服务器已添加，YiYi 尚不能访问 MoviePilot，请检查回调地址和网络")
+            if result.json().get("success"):
+                self._consecutive_transient_failures = 0
+                self._set_message("双向连接成功")
+            else:
+                self._handle_transient_failure("媒体服务器已添加，YiYi 尚不能访问 MoviePilot，请检查回调地址和网络")
+        except TransientIntegrationError as error:
+            if self._current(generation):
+                self._handle_transient_failure(str(error))
         except IntegrationError as error:
             if self._current(generation):
+                self._consecutive_transient_failures = 0
                 self._set_message(str(error))
         except (ValueError, TypeError, KeyError):
             if self._current(generation):
+                self._consecutive_transient_failures = 0
                 self._set_message("远端响应格式无效，请检查地址及 YiYi 版本")
         except Exception:  # 第三方服务与运行环境异常不能把密钥或请求体写入日志。
             if self._current(generation):
-                self._set_message("连接暂时不可用，稍后自动重试")
+                self._handle_transient_failure("连接暂时不可用，稍后自动重试")
         finally:
             self._lock.release()
+
+    def _handle_transient_failure(self, message: str):
+        """已处于双向连接成功时，对单次瞬时抖动做防抖，连续达到阈值才变更对外状态"""
+        if self.get_data("status") == "双向连接成功":
+            self._consecutive_transient_failures += 1
+            if self._consecutive_transient_failures < TRANSIENT_FAILURE_THRESHOLD:
+                log_warn = getattr(logger, "warning", None) or getattr(logger, "warn", None) or logger.info
+                log_warn(
+                    f"YiYi Media：瞬时连接波动（第 {self._consecutive_transient_failures}/"
+                    f"{TRANSIENT_FAILURE_THRESHOLD} 次），暂维持已连接状态并在下次检查重试：{message}"
+                )
+                return
+        self._set_message(message)
 
     def _current(self, generation: int) -> bool:
         return self._enabled and self._generation == generation
@@ -2109,7 +2184,7 @@ class YiYiMedia(_PluginBase):
                     raise IntegrationError("配置已变更")
                 self.save_data("instance_id", state["instance_id"])
                 # 先落盘，再发交换请求；丢失响应时仍能携带同一组凭据幂等重试。
-                self.save_data(STATE_KEY, state)
+                self._save_connection_state(state)
         response = self._request("POST", base + API_BASE + "/exchange", payload={
             "pairingCode": code, "instanceId": state["instance_id"], "callbackUrl": state["callback_url"],
             "callbackKey": state["callback_key"], "accessKey": state["access_key"],
@@ -2123,7 +2198,7 @@ class YiYiMedia(_PluginBase):
             if not self._current(generation):
                 raise IntegrationError("配置已变更")
             state["connection_id"] = connection_id
-            self.save_data(STATE_KEY, state)
+            self._save_connection_state(state)
             self._config["pairing_code"] = ""
             self.update_config(self._config)
         return state
@@ -2181,13 +2256,15 @@ class YiYiMedia(_PluginBase):
         with self._state_lock:
             self._enabled = False
             self._generation += 1
+            self._consecutive_transient_failures = 0
             self._search_cache.clear()
-            self.save_data(STATE_KEY, {})
+            self._save_connection_state({})
             self.save_data(SUBSCRIPTIONS_KEY, {})
             self._config.update({"enabled": False, "disconnect": False, "pairing_code": ""})
             self.update_config(self._config)
             self._disable_server()
             self._set_message(message)
+        self._reset_http_session()
 
     def _set_message(self, message: str):
         if self.get_data("status") != message:
@@ -2205,19 +2282,72 @@ class YiYiMedia(_PluginBase):
         _ = parsed.port
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
 
+    @classmethod
+    def _get_http_session(cls):
+        """惰性创建并复用持久化 requests.Session（HTTP Keep-Alive）"""
+        if requests is None:
+            return None
+        with cls._http_session_lock:
+            if cls._http_session is None:
+                cls._http_session = requests.Session()
+            return cls._http_session
+
+    @classmethod
+    def _reset_http_session(cls, failed_session: Any = None):
+        """丢弃并关闭失效会话，确保重试时重新建立干净的 TCP 连接"""
+        with cls._http_session_lock:
+            if failed_session is not None and cls._http_session is not failed_session:
+                return
+            old = cls._http_session
+            cls._http_session = None
+        if old is not None and hasattr(old, "close"):
+            try:
+                old.close()
+            except Exception:
+                pass
+
     @staticmethod
-    def _request(method: str, url: str, key: Optional[str] = None, payload: Optional[dict] = None):
+    def _build_http_client(timeout: int, session: Any = None):
+        if session is not None:
+            try:
+                return RequestUtils(timeout=timeout, session=session)
+            except TypeError:
+                return RequestUtils(timeout=timeout)
+        return RequestUtils(timeout=timeout)
+
+    @classmethod
+    def _request(cls, method: str, url: str, key: Optional[str] = None, payload: Optional[dict] = None):
         headers = {"X-YiYi-Integration-Key": key} if key else {}
-        client = RequestUtils(timeout=8)
-        if method == "GET":
-            return client.get_res(url=url, headers=headers, allow_redirects=False, verify=True)
-        return client.post_res(url=url, json=payload, headers=headers, allow_redirects=False, verify=True)
+        timeout = ACTIVATE_REQUEST_TIMEOUT_SECONDS if url.endswith("/activate") else REQUEST_TIMEOUT_SECONDS
+        attempts = max(1, REQUEST_RETRY_ATTEMPTS)
+        response = None
+        for attempt in range(attempts):
+            session = cls._get_http_session()
+            if session is not None and hasattr(session, "headers"):
+                session.headers.pop("X-YiYi-Integration-Key", None)
+            client = cls._build_http_client(timeout=timeout, session=session)
+            if method == "GET":
+                response = client.get_res(url=url, headers=headers, allow_redirects=False, verify=True)
+            else:
+                response = client.post_res(url=url, json=payload, headers=headers, allow_redirects=False, verify=True)
+            if session is not None and hasattr(session, "headers"):
+                session.headers.pop("X-YiYi-Integration-Key", None)
+            status_code = getattr(response, "status_code", None) if response is not None else None
+            if response is not None and status_code not in TRANSIENT_HTTP_STATUSES:
+                return response
+            cls._reset_http_session(session)
+            if attempt + 1 < attempts and REQUEST_RETRY_DELAY_SECONDS > 0:
+                time.sleep(REQUEST_RETRY_DELAY_SECONDS)
+        return response
 
     @staticmethod
     def _require_ok(response):
         if response is None or response.status_code != 200:
             status = response.status_code if response is not None else "不可达"
-            raise IntegrationError(f"远端请求未成功（{status}），请检查地址、配对码及网络")
+            message = f"远端请求未成功（{status}），请检查地址、配对码及网络"
+            if response is None or response.status_code in TRANSIENT_HTTP_STATUSES:
+                raise TransientIntegrationError(message)
+            raise IntegrationError(message)
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """分组展示连接配置，仅返回脱敏状态和用户输入字段"""
@@ -2296,7 +2426,10 @@ class YiYiMedia(_PluginBase):
         with self._state_lock:
             self._enabled = False
             self._generation += 1
+            self._consecutive_transient_failures = 0
+            self._cached_state = None
             self._search_cache.clear()
+        self._reset_http_session()
         if self._scheduler:
             self._scheduler.shutdown(wait=False)
             self._scheduler = None
