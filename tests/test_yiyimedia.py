@@ -155,6 +155,9 @@ def test_missing_system_name_preserves_server_and_retries(plugin, monkeypatch, b
         assert plugin.get_data("status") != "双向连接成功"
     plugin.servers = []
     plugin.synchronize()
+    if transient:
+        assert plugin.get_data("status") == "双向连接成功"
+        plugin.synchronize()
     assert plugin.servers == []
     assert plugin.get_data("status") != "双向连接成功"
     install_request(monkeypatch, plugin)
@@ -1522,10 +1525,12 @@ def test_transient_failure_debounce_and_async_ping_cache(load_v3_host_plugin, mo
     plugin.synchronize()
     assert plugin.get_data("status") == "双向连接成功"
 
-    # 5. 连续两次回调探测失败：第 1 次防抖保持已连接，第 2 次转为异常文案
+    # 5. 连续三次回调探测失败：前 2 次防抖保持已连接，第 3 次转为异常文案
     monkeypatch.setattr(plugin, "_request", lambda method, url, key=None, payload=None: (
         response({"success": False}) if url.endswith("/activate") else successful_request(method, url, key, payload)
     ))
+    plugin.synchronize()
+    assert plugin.get_data("status") == "双向连接成功"
     plugin.synchronize()
     assert plugin.get_data("status") == "双向连接成功"
     plugin.synchronize()
@@ -1647,4 +1652,79 @@ def test_stale_route_delegates_to_reloaded_active_plugin(load_v3_host_plugin, mo
         # 5. 插件彻底卸载（running_plugins 无记录）时回退旧实例并正确返回 401
         running.clear()
         assert client.get("/ping", headers={"X-YiYi-Integration-Key": key}).status_code == 401
+
+
+@pytest.mark.parametrize("plugin_rel_path", [
+    "plugins.v2/yiyimedia/__init__.py",
+    "plugins.v3/yiyimedia/__init__.py",
+])
+def test_steady_state_throttles_activate_and_retries_on_failure_or_change(load_v3_host_plugin, monkeypatch, plugin_rel_path):
+    """稳态已连接时每 10 分钟执行一次 /activate，但重启首轮、回调变更、协议落后、到期及失败重试立即执行"""
+    module, plugin = load_v3_host_plugin(plugin_rel_path)
+    clock = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+
+    remote_status = {"status": "CONNECTED", "protocolVersion": module.PROTOCOL_VERSION}
+    activate_ok = [True]
+    calls = []
+
+    def request(method, url, key=None, payload=None):
+        calls.append((method, url))
+        if url.endswith("/status"):
+            return response(dict(remote_status))
+        if url.endswith("/activate"):
+            return response({"success": activate_ok[0]})
+        return successful_request(method, url, key, payload)
+
+    monkeypatch.setattr(plugin, "_request", request)
+
+    # 1. 启动首轮必须执行 /activate
+    plugin.synchronize()
+    assert plugin.get_data("status") == "双向连接成功"
+    assert sum(1 for _, u in calls if u.endswith("/activate")) == 1
+
+    # 2. 稳态未满 10 分钟跳过 /activate，但仍检查 /status
+    calls.clear()
+    clock[0] += 60.0
+    plugin.synchronize()
+    assert any(u.endswith("/status") for _, u in calls)
+    assert not any(u.endswith("/activate") for _, u in calls)
+
+    # 3. 回调地址变更时立刻触发 /activate
+    calls.clear()
+    plugin._config["callback_url"] = "https://mp-new.example.com"
+    clock[0] += 60.0
+    plugin.synchronize()
+    assert any(u.endswith("/callback") for _, u in calls)
+    assert sum(1 for _, u in calls if u.endswith("/activate")) == 1
+
+    # 4. 远端协议版本低于插件版本时立刻触发 /activate 重新协商
+    calls.clear()
+    remote_status["protocolVersion"] = module.PROTOCOL_VERSION - 1
+    clock[0] += 60.0
+    plugin.synchronize()
+    assert sum(1 for _, u in calls if u.endswith("/activate")) == 1
+    remote_status["protocolVersion"] = module.PROTOCOL_VERSION
+
+    # 5. 满 10 分钟后触发周期性 /activate；若失败 1 次则保持已连接并在下一分钟立刻重试（不再等 10 分钟）
+    calls.clear()
+    activate_ok[0] = False
+    clock[0] += module.STEADY_ACTIVATE_INTERVAL_SECONDS
+    plugin.synchronize()
+    assert sum(1 for _, u in calls if u.endswith("/activate")) == 1
+    assert plugin.get_data("status") == "双向连接成功"
+
+    calls.clear()
+    activate_ok[0] = True
+    clock[0] += 60.0
+    plugin.synchronize()
+    assert sum(1 for _, u in calls if u.endswith("/activate")) == 1
+    assert plugin.get_data("status") == "双向连接成功"
+
+    # 6. 恢复成功后重新进入 10 分钟节流窗口
+    calls.clear()
+    clock[0] += 60.0
+    plugin.synchronize()
+    assert not any(u.endswith("/activate") for _, u in calls)
+
 

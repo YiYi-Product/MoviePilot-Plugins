@@ -134,7 +134,8 @@ ACTIVATE_REQUEST_TIMEOUT_SECONDS = 20
 REQUEST_RETRY_ATTEMPTS = 2
 REQUEST_RETRY_DELAY_SECONDS = 0.4
 TRANSIENT_HTTP_STATUSES = (502, 503, 504)
-TRANSIENT_FAILURE_THRESHOLD = 2
+TRANSIENT_FAILURE_THRESHOLD = 3
+STEADY_ACTIVATE_INTERVAL_SECONDS = 600
 MEDIASERVER_SYNC_LOCK_TIMEOUT_SECONDS = 0.2
 
 
@@ -152,7 +153,7 @@ class YiYiMedia(_PluginBase):
     plugin_name = "YiYi Media"
     plugin_desc = "双向配对授权、自动添加 YiYi Media 媒体服务器并联动处理求片订阅、缺集直连下载与审核种子投递。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.5.2"
+    plugin_version = "1.5.3"
     plugin_author = "YiYi-Product"
     author_url = "https://github.com/YiYi-Product"
     plugin_config_prefix = "yiyimedia_"
@@ -172,6 +173,7 @@ class YiYiMedia(_PluginBase):
         self._search_cache: Dict[str, Dict[str, Any]] = {}
         self._cached_state: Optional[Dict[str, Any]] = None
         self._consecutive_transient_failures = 0
+        self._last_activate_verified_at = 0.0
 
     def init_plugin(self, config: Optional[dict] = None):
         """延后建立连接，确保插件回调路由已完成注册"""
@@ -181,6 +183,7 @@ class YiYiMedia(_PluginBase):
             self._config = dict(config or {})
             self._enabled = bool(self._config.get("enabled"))
             self._consecutive_transient_failures = 0
+            self._last_activate_verified_at = 0.0
             self._cached_state = copy.deepcopy(self.get_data(STATE_KEY) or {}) if self._enabled else None
         if not self._enabled and not self._config.get("disconnect"):
             self._disable_server()
@@ -338,6 +341,7 @@ class YiYiMedia(_PluginBase):
             state = self._get_connection_state()
         if authorization is not None and authorization != (self._generation, state.get("connection_id")):
             raise HTTPException(status_code=401, detail="连接已变更，请重新验证")
+        self._last_activate_verified_at = time.monotonic()
         return {
             "instanceId": state.get("instance_id"),
             "connectionId": state.get("connection_id"),
@@ -2125,8 +2129,16 @@ class YiYiMedia(_PluginBase):
                     self._clear_binding("YiYi 已撤销授权或授权管理员不可用，请重新配对")
                 return
             self._require_ok(status)
+            status_payload: Dict[str, Any] = {}
+            try:
+                parsed_status = status.json()
+                if isinstance(parsed_status, dict):
+                    status_payload = parsed_status
+            except (ValueError, TypeError):
+                status_payload = {}
             callback = self._normalize_url(self._config.get("callback_url") or settings.APP_DOMAIN or state["callback_url"])
-            if callback != state["callback_url"]:
+            callback_changed = callback != state["callback_url"]
+            if callback_changed:
                 updated = self._request("POST", base + API_BASE + "/client/" + state["connection_id"] + "/callback",
                                         key=state["access_key"], payload={"callbackUrl": callback})
                 self._require_ok(updated)
@@ -2153,6 +2165,9 @@ class YiYiMedia(_PluginBase):
                 if not self._current(generation):
                     return
                 self._upsert_server(state, server_url, name.strip())
+            if not self._should_verify_callback(status_payload, callback_changed):
+                self._consecutive_transient_failures = 0
+                return
             result = self._request("POST", base + API_BASE + "/client/" + state["connection_id"] + "/activate",
                                    key=state["access_key"])
             self._require_ok(result)
@@ -2160,6 +2175,7 @@ class YiYiMedia(_PluginBase):
                 return
             if result.json().get("success"):
                 self._consecutive_transient_failures = 0
+                self._last_activate_verified_at = time.monotonic()
                 self._set_message("双向连接成功")
             else:
                 self._handle_transient_failure("媒体服务器已添加，YiYi 尚不能访问 MoviePilot，请检查回调地址和网络")
@@ -2179,6 +2195,21 @@ class YiYiMedia(_PluginBase):
                 self._handle_transient_failure("连接暂时不可用，稍后自动重试")
         finally:
             self._lock.release()
+
+    def _should_verify_callback(self, status_payload: Dict[str, Any], callback_changed: bool) -> bool:
+        """稳态已连接且协议版本已对齐时，按 STEADY_ACTIVATE_INTERVAL_SECONDS 节流反向 /ping 探测"""
+        if callback_changed or self._consecutive_transient_failures > 0:
+            return True
+        if self.get_data("status") != "双向连接成功":
+            return True
+        if status_payload.get("status") != "CONNECTED":
+            return True
+        remote_proto = self._optional_int(status_payload.get("protocolVersion")) or 0
+        if remote_proto < PROTOCOL_VERSION:
+            return True
+        if self._last_activate_verified_at <= 0:
+            return True
+        return (time.monotonic() - self._last_activate_verified_at) >= STEADY_ACTIVATE_INTERVAL_SECONDS
 
     def _handle_transient_failure(self, message: str):
         """已处于双向连接成功时，对单次瞬时抖动做防抖，连续达到阈值才变更对外状态"""
@@ -2285,6 +2316,7 @@ class YiYiMedia(_PluginBase):
             self._enabled = False
             self._generation += 1
             self._consecutive_transient_failures = 0
+            self._last_activate_verified_at = 0.0
             self._search_cache.clear()
             self._save_connection_state({})
             self.save_data(SUBSCRIPTIONS_KEY, {})
@@ -2455,6 +2487,7 @@ class YiYiMedia(_PluginBase):
             self._enabled = False
             self._generation += 1
             self._consecutive_transient_failures = 0
+            self._last_activate_verified_at = 0.0
             self._cached_state = None
             self._search_cache.clear()
         self._reset_http_session()
