@@ -107,6 +107,14 @@ try:
 except ImportError:  # pragma: no cover - 兼容精简宿主环境
     mediaserver_sync_lock = None
 
+try:
+    from app.core.plugin import PluginManager
+except ImportError:  # pragma: no cover - 兼容精简宿主环境
+    try:
+        from app.sdk.plugin import PluginManager
+    except ImportError:
+        PluginManager = None
+
 API_BASE = "/api/media/integrations/moviepilot"
 STATE_KEY = "connection"
 SUBSCRIPTIONS_KEY = "subscriptions"
@@ -144,7 +152,7 @@ class YiYiMedia(_PluginBase):
     plugin_name = "YiYi Media"
     plugin_desc = "双向配对授权、自动添加 YiYi Media 媒体服务器并联动处理求片订阅、缺集直连下载与审核种子投递。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.5.1"
+    plugin_version = "1.5.2"
     plugin_author = "YiYi-Product"
     author_url = "https://github.com/YiYi-Product"
     plugin_config_prefix = "yiyimedia_"
@@ -195,63 +203,83 @@ class YiYiMedia(_PluginBase):
         """配对和连通检查由插件自己的调度器执行"""
         return []
 
+    def _resolve_active_plugin(self):
+        """MoviePilot 重载插件（如认证后 init_config）可能未刷新 FastAPI 路由，动态转发到当前活跃实例"""
+        if PluginManager is not None:
+            try:
+                manager = PluginManager()
+                running = getattr(manager, "running_plugins", None)
+                if not isinstance(running, dict):
+                    running = getattr(manager, "_running_plugins", None)
+                if isinstance(running, dict):
+                    candidate = running.get(self.__class__.__name__)
+                    if candidate is not None and hasattr(candidate, "verify_integration_key"):
+                        return candidate
+            except Exception:
+                pass
+        return self
+
     def get_api(self) -> List[Dict[str, Any]]:
         """仅豁免全局 API_TOKEN 检查，所有回调必须通过独立鉴权依赖"""
         async def ping_auth(key: Optional[str] = Header(default=None, alias="X-YiYi-Integration-Key")):
             """基于内存快照执行鉴权，避免高负载下 ping 阻塞在同步线程池或数据库查询"""
-            return self._verify_integration_key_fast(key)
+            return self._resolve_active_plugin()._verify_integration_key_fast(key)
 
         async def ping_callback(authorization=Depends(ping_auth)):
             """在事件循环内直接响应连通探测，降低回调超时率"""
-            return self._ping_fast(authorization)
+            return self._resolve_active_plugin()._ping_fast(authorization)
 
-        def disconnect_callback(authorization=Depends(self.verify_integration_key)):
+        def callback_auth(key: Optional[str] = Header(default=None, alias="X-YiYi-Integration-Key")):
+            """动态路由到当前活跃插件实例执行独立鉴权，兼容宿主重载插件后未重注册路由"""
+            return self._resolve_active_plugin().verify_integration_key(key)
+
+        def disconnect_callback(authorization=Depends(callback_auth)):
             """仅解除本次鉴权所对应的绑定"""
-            return self.disconnect(authorization)
+            return self._resolve_active_plugin().disconnect(authorization)
 
         def create_subscribe_callback(payload: Dict[str, Any] = Body(...),
-                                      authorization=Depends(self.verify_integration_key)):
+                                      authorization=Depends(callback_auth)):
             """按已验证连接创建或幂等关联 MoviePilot 订阅"""
-            return self.create_subscribe(payload, authorization)
+            return self._resolve_active_plugin().create_subscribe(payload, authorization)
 
-        def subscribe_options_callback(authorization=Depends(self.verify_integration_key)):
+        def subscribe_options_callback(authorization=Depends(callback_auth)):
             """返回 MoviePilot 已配置的订阅过滤规则组与默认策略"""
-            return self.get_subscribe_options(authorization)
+            return self._resolve_active_plugin().get_subscribe_options(authorization)
 
         def query_subscribes_callback(payload: Dict[str, Any] = Body(...),
-                                      authorization=Depends(self.verify_integration_key)):
+                                      authorization=Depends(callback_auth)):
             """批量读取关联订阅的当前状态与剩余集数"""
-            return self.query_subscribes(payload, authorization)
+            return self._resolve_active_plugin().query_subscribes(payload, authorization)
 
         def cancel_subscribe_callback(payload: Dict[str, Any] = Body(...),
-                                      authorization=Depends(self.verify_integration_key)):
+                                      authorization=Depends(callback_auth)):
             """取消指定的 MoviePilot 订阅"""
-            return self.cancel_subscribe(payload, authorization)
+            return self._resolve_active_plugin().cancel_subscribe(payload, authorization)
 
         def search_downloads_callback(payload: Dict[str, Any] = Body(...),
-                                      authorization=Depends(self.verify_integration_key)):
+                                      authorization=Depends(callback_auth)):
             """按 TMDB ID 与季/集检索候选资源，返回脱敏列表并缓存会话句柄"""
-            return self.search_downloads(payload, authorization)
+            return self._resolve_active_plugin().search_downloads(payload, authorization)
 
         def trigger_download_callback(payload: Dict[str, Any] = Body(...),
-                                      authorization=Depends(self.verify_integration_key)):
+                                      authorization=Depends(callback_auth)):
             """触发 MoviePilot 直接下载（支持 AUTO 自动优选补全与 SELECTED 手动选种下载）"""
-            return self.trigger_download(payload, authorization)
+            return self._resolve_active_plugin().trigger_download(payload, authorization)
 
         def upload_torrent_download_callback(payload: Dict[str, Any] = Body(...),
-                                             authorization=Depends(self.verify_integration_key)):
+                                             authorization=Depends(callback_auth)):
             """接收 YiYi 管理员审核通过的用户种子文件，按指定 TMDB ID 与季/集推送 MoviePilot 下载"""
-            return self.upload_torrent_download(payload, authorization)
+            return self._resolve_active_plugin().upload_torrent_download(payload, authorization)
 
         def query_downloads_callback(payload: Dict[str, Any] = Body(...),
-                                     authorization=Depends(self.verify_integration_key)):
+                                     authorization=Depends(callback_auth)):
             """按下载任务 hash 批量查询 MoviePilot 下载进度与状态"""
-            return self.query_downloads(payload, authorization)
+            return self._resolve_active_plugin().query_downloads(payload, authorization)
 
         def sync_mediaserver_items_callback(payload: Dict[str, Any] = Body(...),
-                                            authorization=Depends(self.verify_integration_key)):
+                                            authorization=Depends(callback_auth)):
             """接收 YiYi 媒体库增量同步条目，精准写入 MoviePilot 本地 mediaserveritem 缓存"""
-            return self.sync_mediaserver_items(payload, authorization)
+            return self._resolve_active_plugin().sync_mediaserver_items(payload, authorization)
 
         return [
             {"path": "/ping", "endpoint": ping_callback, "methods": ["GET"],

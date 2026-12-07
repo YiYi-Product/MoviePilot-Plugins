@@ -1573,3 +1573,78 @@ def test_transient_failure_debounce_and_async_ping_cache(load_v3_host_plugin, mo
         # 8. 解除绑定后内存快照同步失效，/ping 立即返回 401
         assert client.post("/disconnect", headers={"X-YiYi-Integration-Key": key}).status_code == 200
         assert client.get("/ping", headers={"X-YiYi-Integration-Key": key}).status_code == 401
+
+
+@pytest.mark.parametrize("plugin_rel_path", [
+    "plugins.v2/yiyimedia/__init__.py",
+    "plugins.v3/yiyimedia/__init__.py",
+])
+def test_stale_route_delegates_to_reloaded_active_plugin(load_v3_host_plugin, monkeypatch, plugin_rel_path):
+    """宿主重载插件（如认证后 init_config）未刷新 FastAPI 路由时，旧路由自动转发到当前活跃插件实例"""
+    module, old_plugin = load_v3_host_plugin(plugin_rel_path)
+    install_request(monkeypatch, old_plugin)
+    old_plugin.synchronize()
+    assert old_plugin.get_data("status") == "双向连接成功"
+    key = old_plugin.get_data("connection")["callback_key"]
+
+    # 1. FastAPI 路由仅按首次启动时的旧实例注册一次
+    app = FastAPI()
+    for api in old_plugin.get_api():
+        api = dict(api)
+        api.pop("allow_anonymous")
+        app.add_api_route(**api)
+
+    # 2. 模拟 MoviePilot PluginManager.init_config()：停止旧实例并重新创建新实例，但不重注册路由
+    persisted_data = dict(old_plugin.data)
+    old_plugin.stop_service()
+    assert old_plugin.get_state() is False
+
+    new_plugin = module.YiYiMedia()
+    new_plugin.data = persisted_data
+    new_plugin.systemconfig = old_plugin.systemconfig
+    new_plugin.eventmanager = old_plugin.eventmanager
+    new_plugin.init_plugin({
+        "enabled": True,
+        "yiyi_url": "https://yiyi.example.com",
+        "callback_url": "https://mp.example.com",
+    })
+    assert new_plugin.get_state() is True
+
+    running = {"YiYiMedia": new_plugin}
+
+    class FakePluginManager:
+        @property
+        def running_plugins(self):
+            return running
+
+    monkeypatch.setattr(module, "PluginManager", FakePluginManager)
+
+    with TestClient(app) as client:
+        # 3. 绑定在旧实例上的 /ping、/subscribes/query、/mediaserver/sync-items 全部透明转发到新实例
+        ping_res = client.get("/ping", headers={"X-YiYi-Integration-Key": key})
+        assert ping_res.status_code == 200
+        assert ping_res.json()["connectionId"] == CONNECTION_ID
+
+        sub_res = client.post(
+            "/subscribes/query",
+            headers={"X-YiYi-Integration-Key": key},
+            json={"mpSubscribeIds": []},
+        )
+        assert sub_res.status_code == 200
+
+        sync_res = client.post(
+            "/mediaserver/sync-items",
+            headers={"X-YiYi-Integration-Key": key},
+            json={"items": []},
+        )
+        assert sync_res.status_code == 200
+        assert sync_res.json()["action"] == "NOOP"
+
+        # 4. 新实例被停用后，旧路由转发到新实例并正确返回 401
+        new_plugin.stop_service()
+        assert client.get("/ping", headers={"X-YiYi-Integration-Key": key}).status_code == 401
+
+        # 5. 插件彻底卸载（running_plugins 无记录）时回退旧实例并正确返回 401
+        running.clear()
+        assert client.get("/ping", headers={"X-YiYi-Integration-Key": key}).status_code == 401
+
